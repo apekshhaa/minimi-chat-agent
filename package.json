@@ -8,9 +8,9 @@
     "node": ">=20"
   },
   "scripts": {
-    "dev": "tsx watch src/server.ts",
-    "start": "tsx src/server.ts",
-    "seed": "tsx scripts/seed-demo.ts",
+    "dev": "node --import ./scripts/windows-tsx-preload.mjs --watch --import=tsx src/server.ts",
+    "start": "node --import ./scripts/windows-tsx-preload.mjs --import=tsx src/server.ts",
+    "seed": "node --import ./scripts/windows-tsx-preload.mjs --import=tsx scripts/seed-demo.ts",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test test/*.test.ts"
   },

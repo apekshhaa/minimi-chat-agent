@@ -1,6 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { randomUUID } from "node:crypto";
-import { MAX_RECALL_EXCHANGES, MemoryStore, recall, renderMemory, toExchanges, withUserLock, type Recall, type SourceRef } from "./memory.ts";
+import { MAX_RECALL_EXCHANGES, MemoryStore, recall, renderMemory, toExchanges, tokens, withUserLock, type Recall, type SourceRef } from "./memory.ts";
 import { INSTRUCTIONS, dynamicContext } from "./prompt.ts";
 import { SEARCH_TOOL, SourceRegistry, formatResults, type SearchProvider } from "./search.ts";
 import { formatDay, formatStamp } from "./time.ts";
@@ -261,18 +261,23 @@ export async function runTurn(deps: AgentDeps, input: TurnInput, emit: (e: Agent
 }
 
 const SMALL_TALK = /^(hi|hello|hey|good morning|good afternoon|good evening|thanks|thank you|bye|goodbye)[!. ]*$/i;
-const PAST_CHAT_CUE = /\b(?:what did (?:i|we) ask|did i ask|have i asked|i asked(?: you)?|what did you (?:say|tell|recommend)|we (?:discussed|talked|covered|shortlisted)|you (?:said|told|recommended|suggested|mentioned)|earlier|last time|previous(?:ly)? (?:conversation|chat|question|answer|asked|discussed)|remember|past conversation|our conversation|our chat|that answer|your answer|still (?:correct|true|valid|right|accurate)|those (?:options|tools))\b/i;
-const BARE_TEMPORAL_RECALL = /^\s*(?:(?:on|about)\s+)?(?:(?:last|this)\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|week|month|yesterday|\d{1,2}(?:st|nd|rd|th)?\s+[a-z]+)(?:\s+\d{4})?\s*[?!.]*\s*$/i;
-const CURRENT_UPDATE_CUE = /\b(?:still correct|still true|still valid|still right|changed|change|latest|now|update|updated|current|verify|verified|verification|since then)\b/i;
+const PAST_CHAT_CUE = /\b(?:what did (?:i|we) ask|did i ask|have i asked|when did (?:i|we) (?:ask|discuss|talk)|i asked(?: you)?|what did you (?:say|tell|recommend)|we (?:discussed|talked|covered|shortlisted)|you (?:said|told|recommended|suggested|mentioned)|earlier|last time|previous(?:ly)? (?:conversation|chat|question|answer|asked|discussed)|remember|past conversation|our conversation|our chat|that answer|your answer|still (?:correct|true|valid|right|accurate)|those (?:options|tools))\b/i;
+const BARE_TEMPORAL_RECALL = /^\s*(?:(?:on|about)\s+)?(?:(?:last|this)\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|week|month|yesterday|last|\d{1,2}(?:st|nd|rd|th)?\s+[a-z]+)(?:\s+\d{4})?\s*[?!.]*\s*$/i;
+const CURRENT_UPDATE_CUE = /\b(?:still correct|still true|still valid|still right|changed|change|latest|now|today(?:'s)?|update|updated|current|verify|verified|verification|since then)\b/i;
+const QUERY_FILLER = new Set(("small startup team seller sales person choosing shortlist shortlisted compare comparison them us about asked ask did what when you we i then since changed change still correct today now latest current update has any anything is your answer on last tuesday monday week month use should would").split(" "));
+const MONTH_PATTERN = "jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?";
+const TOPIC_FILLER = new Set([...QUERY_FILLER, "crm", "tool", "tools", "option", "options", "item", "items", "vendor", "vendors", "product", "products", "app", "apps", "platform", "platforms", "price", "prices", "pricing", "cost", "costs", "latest", "information"]);
 
-function oneSentenceSnippet(text: string, maxChars = 260): string {
-  const clean = text.replace(/\s+/g, " ").trim();
-  if (!clean) return "";
-  const first = clean.match(/^(.+?[.!?])(?:\s|$)/)?.[1] ?? clean;
-  if (first.length <= maxChars) return first;
-  const clipped = first.slice(0, maxChars - 1);
-  const boundary = clipped.lastIndexOf(" ");
-  return `${clipped.slice(0, boundary > maxChars * 0.6 ? boundary : clipped.length).trimEnd()}…`;
+export function shouldSearchWeb(message: string): boolean {
+  const asksAboutPast = PAST_CHAT_CUE.test(message) || BARE_TEMPORAL_RECALL.test(message);
+  return !asksAboutPast || CURRENT_UPDATE_CUE.test(message);
+}
+
+function plainSnippet(text: string, maxChars = 140): string {
+  const clean = text.replace(/<[^>]*>/g, " ").replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">")
+    .replace(/\s+/g, " ").trim();
+  return clean.slice(0, maxChars).trimEnd();
 }
 
 function cleanEarlierAnswer(text: string): string {
@@ -293,13 +298,42 @@ export function normalizeNoKeyQuery(message: string): string {
     .replace(/^\s*(?:please\s+)?(?:can you\s+)?/i, "")
     .replace(/^what (?:has )?changed in\s+/i, "")
     .replace(/^tell me about\s+/i, "")
+    .replace(/\b(?:what did (?:i|we) ask(?: you)?|what did we discuss|when did (?:i|we) (?:ask|discuss|talk))\b/gi, " ")
+    .replace(/\b(?:i asked you about|i asked about|we discussed|we talked about|what did (?:i|we) ask(?: you)?(?: about)?)\b/gi, " ")
+    .replace(/\b(?:has any|has anything|have any)\b/gi, " ")
+    .replace(/\b(?:changed|change) since then\b/gi, " ")
+    .replace(/\b(?:is|was) (?:your|the) answer still correct(?: today)?\b/gi, " ")
+    .replace(new RegExp(`\\b\\d{1,2}(?:st|nd|rd|th)?\\s+(?:${MONTH_PATTERN})\\.?[,]?\\s*(?:\\d{4})?\\b`, "gi"), " ")
+    .replace(new RegExp(`\\b(?:${MONTH_PATTERN})\\s+\\d{1,2}(?:st|nd|rd|th)?[,]?\\s*(?:\\d{4})?\\b`, "gi"), " ")
     .replace(/\b(?:this|last|next)\s+(?:week|month|year)\b/gi, " ")
     .replace(/\b(?:on\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/gi, " ")
+    .replace(/\b(?:last|this|next)\b/gi, " ")
     .replace(/\b(?:today|yesterday|tomorrow|currently|right now)\b/gi, " ")
     .replace(/[?!.]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
   return query || message.trim().replace(/[?!.]+/g, " ").trim();
+}
+
+function augmentSearchQuery(query: string, exchanges: ReturnType<typeof toExchanges>, message: string): string {
+  if (!CURRENT_UPDATE_CUE.test(message)) return query;
+  const topicalTerms = (text: string) => tokens(text).map((word) => word.replace(/[.,!?;:]+$/g, ""))
+    .filter((word) => word && !QUERY_FILLER.has(word) && !/^\d+$/.test(word));
+  const topics = exchanges.flatMap((exchange) => topicalTerms(exchange.user.text));
+  const promptTopics = exchanges.length ? [] : topicalTerms(normalizeNoKeyQuery(message));
+  const current = topicalTerms(query);
+  const combined = [...new Set([...(topics.length ? topics.slice(0, 10) : promptTopics.slice(0, 10)), ...current])].slice(0, 16);
+  return combined.join(" ") || query;
+}
+
+function explicitPromptTopic(message: string): string {
+  const normalized = normalizeNoKeyQuery(message);
+  const originalTerms = new Map<string, string>();
+  for (const term of normalized.match(/[a-z0-9][a-z0-9.+#-]*/gi) ?? []) {
+    if (!originalTerms.has(term.toLowerCase())) originalTerms.set(term.toLowerCase(), term);
+  }
+  return Array.from(new Set(tokens(normalized).filter((word) => !TOPIC_FILLER.has(word) && !/^\d+$/.test(word))))
+    .map((word) => originalTerms.get(word) ?? word).slice(0, 8).join(" ");
 }
 
 /** No-key answer path: it still runs app-owned memory recall and live search, then cites retrieved material. */
@@ -310,14 +344,17 @@ export async function runGroundedTurn(deps: AgentDeps, input: TurnInput, emit: (
     const turns = await deps.memory.load(input.userId);
     const exchanges = toExchanges(turns, MAX_RECALL_EXCHANGES);
     const asksPastChat = PAST_CHAT_CUE.test(input.message) || BARE_TEMPORAL_RECALL.test(input.message);
-    const memoryOnlyQuery = asksPastChat && !CURRENT_UPDATE_CUE.test(input.message);
     const rec: Recall = asksPastChat
       ? recall({ exchanges, message: input.message, now, tz: input.tz, currentThreadId: input.threadId })
       : { exchanges: [], windows: [], reason: "none" };
-    const threadHistory = exchanges.filter((exchange) => exchange.threadId === input.threadId && exchange.assistant)
-      .filter((exchange) => !rec.windows.length || rec.windows.some((window) => exchange.ts >= window.from && exchange.ts < window.to))
-      .slice(-3);
-    const recalled = [...rec.exchanges, ...threadHistory].sort((a, b) => a.ts.getTime() - b.ts.getTime()).slice(-3);
+    const matchingExchanges = rec.windows.length
+      ? exchanges.filter((exchange) => rec.windows.some((window) => exchange.ts >= window.from && exchange.ts < window.to))
+      : [];
+    const threadHistory = asksPastChat && !rec.windows.length ? exchanges
+      .filter((exchange) => exchange.threadId === input.threadId && exchange.assistant)
+      .slice(-3) : [];
+    const recalled = (rec.windows.length ? matchingExchanges : [...rec.exchanges, ...threadHistory])
+      .sort((a, b) => a.ts.getTime() - b.ts.getTime()).slice(-3);
     if (asksPastChat) {
       emit({ type: "status", text: recalled.length ? `Recalled ${recalled.length} earlier exchange${recalled.length === 1 ? "" : "s"}` : "No stored conversation found for that reference" });
     }
@@ -325,12 +362,56 @@ export async function runGroundedTurn(deps: AgentDeps, input: TurnInput, emit: (
     const requestId = randomUUID();
     await deps.memory.append(input.userId, [{ id: randomUUID(), requestId, ts: now.toISOString(), threadId: input.threadId, role: "user", text: input.message }]);
 
+    if (rec.windows.length && matchingExchanges.length === 0) {
+      const range = rec.windows.map((window) => window.label).join(", ");
+      const topic = explicitPromptTopic(input.message);
+      const unnamedItems = /\b(?:\d+\s+)?(?:crm\s+)?(?:tools|options|items|vendors|products|apps|platforms)\b/i.test(input.message);
+      const canSearchNamedTopic = !!topic && shouldSearchWeb(input.message);
+      const registry = new SourceRegistry();
+      let noMatchSearches: string[] = [];
+      let answer: string;
+      if (canSearchNamedTopic) {
+        const query = augmentSearchQuery(normalizeNoKeyQuery(input.message), [], input.message).slice(0, 300) || topic;
+        noMatchSearches = [query];
+        emit({ type: "status", text: `Searching: ${query}` });
+        const parts = ["[No-Key Mode]", `I found no stored conversation for ${range}, so here is the latest information on ${topic}:`];
+        try {
+          const hits = await deps.search.search({ query }, input.signal);
+          formatResults({ query }, hits, registry);
+          for (const hit of hits.slice(0, 5)) {
+            const source = registry.list.find((entry) => entry.url === hit.url);
+            const title = plainSnippet(hit.title, 200);
+            const snippet = plainSnippet(hit.content);
+            if (source && title && snippet) parts.push(`- ${title}: ${snippet} [${source.n}]`);
+          }
+          if (!hits.length) parts.push("No matching live web snippets were found for this query.");
+        } catch (error: any) {
+          if (input.signal?.aborted) throw error;
+          parts.push("Live search was unavailable for this turn.");
+        }
+        answer = parts.join("\n\n");
+      } else {
+        const noRecord = unnamedItems
+          ? `I found no stored conversation for ${range}—which specific tools did you shortlist?`
+          : `I found no stored conversation for ${range}.`;
+        answer = `[No-Key Mode]\n\n${noRecord}`;
+      }
+      if (registry.list.length) emit({ type: "sources", sources: registry.list });
+      emit({ type: "delta", text: answer });
+      await deps.memory.append(input.userId, [{
+        id: randomUUID(), requestId, ts: (deps.now?.() ?? new Date()).toISOString(), threadId: input.threadId,
+        role: "assistant", text: answer, sources: registry.list, searches: noMatchSearches,
+      }]);
+      emit({ type: "done", ms: Date.now() - started });
+      return answer;
+    }
+
     const registry = new SourceRegistry();
     let hits: Awaited<ReturnType<SearchProvider["search"]>> = [];
     let searchError = "";
-    const shouldSearch = !SMALL_TALK.test(input.message.trim()) && !memoryOnlyQuery;
+    const shouldSearch = !SMALL_TALK.test(input.message.trim()) && shouldSearchWeb(input.message);
     if (shouldSearch) {
-      const query = normalizeNoKeyQuery(input.message).slice(0, 300);
+      const query = augmentSearchQuery(normalizeNoKeyQuery(input.message), recalled, input.message).slice(0, 300);
       emit({ type: "status", text: `Searching: ${query}` });
       try {
         hits = await deps.search.search({ query }, input.signal);
@@ -362,12 +443,11 @@ export async function runGroundedTurn(deps: AgentDeps, input: TurnInput, emit: (
       parts.push(range ? `I found no stored conversation for ${range}.` : "I found no stored conversation matching that reference.");
     }
     if (hits.length) {
-      parts.push("Live web results:");
       for (const hit of hits.slice(0, 5)) {
         const source = registry.list.find((s) => s.url === hit.url);
-        const snippet = oneSentenceSnippet(hit.content);
-        const title = hit.title.replace(/\s+/g, " ").trim();
-        if (source && snippet) parts.push(`- **${title}**: ${snippet} [${source.n}]`);
+        const snippet = plainSnippet(hit.content);
+        const title = plainSnippet(hit.title, 200);
+        if (source && snippet) parts.push(`- ${title}: ${snippet} [${source.n}]`);
       }
     } else if (searchError) parts.push(searchError);
     if (SMALL_TALK.test(input.message.trim())) {
@@ -395,6 +475,9 @@ async function runTurnLocked(deps: AgentDeps, input: TurnInput, emit: (e: AgentE
   const turns = await deps.memory.load(userId);
   const exchanges = toExchanges(turns, MAX_RECALL_EXCHANGES);
   const rec = recall({ exchanges, message, now, tz, currentThreadId: threadId });
+  const relevantExchanges = rec.windows.length
+    ? exchanges.filter((exchange) => rec.windows.some((window) => exchange.ts >= window.from && exchange.ts < window.to))
+    : rec.exchanges.length ? rec.exchanges : exchanges.filter((exchange) => exchange.threadId === threadId && exchange.assistant).slice(-3);
   const memoryBlock = renderMemory(rec, tz);
   if (rec.reason !== "none") {
     emit({
@@ -459,7 +542,8 @@ async function runTurnLocked(deps: AgentDeps, input: TurnInput, emit: (e: AgentE
     const results = await Promise.all(
       toolUses.map(async (tu): Promise<Anthropic.ToolResultBlockParam> => {
         const inp = (tu.input ?? {}) as { query?: unknown; since?: unknown; topic?: unknown };
-        const query = typeof inp.query === "string" ? inp.query.trim().slice(0, 300) : "";
+        const rawQuery = typeof inp.query === "string" ? inp.query.trim().slice(0, 300) : "";
+        const query = rawQuery ? augmentSearchQuery(rawQuery, relevantExchanges, message) : "";
         if (tu.name !== "web_search" || !query) {
           return { type: "tool_result", tool_use_id: tu.id, is_error: true, content: "Invalid tool call. Use web_search with a non-empty query." };
         }

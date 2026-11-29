@@ -118,6 +118,31 @@ function mondayOf(dayStart: Date, tz: string): Date {
 }
 
 const NEXT_WORDS = /\b(next|this coming|coming|upcoming|tomorrow|in \d+)\b/i;
+const MONTH_NAME = "jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?";
+const MONTH_INDEX = new Map(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].map((m, i) => [m, i + 1]));
+
+function explicitDateWindow(day: number, monthName: string, yearText: string | undefined, now: Date, tz: string): TimeWindow | null {
+  const month = MONTH_INDEX.get(monthName.slice(0, 3).toLowerCase());
+  if (!month) return null;
+  const today = startOfLocalDay(now, tz);
+  const currentYear = parts(today, tz).y;
+  const explicitYear = yearText !== undefined;
+  let year = explicitYear ? Number(yearText) : currentYear;
+  const tomorrow = addLocalDays(today, 1, tz);
+  const makeDate = (y: number) => new Date(Date.UTC(y, month - 1, day));
+  let utcDate = makeDate(year);
+  if (utcDate.getUTCMonth() + 1 !== month || utcDate.getUTCDate() !== day) return null;
+  let from = localMidnight(year, month, day, tz);
+  if (!explicitYear && from.getTime() >= tomorrow.getTime()) {
+    year--;
+    utcDate = makeDate(year);
+    if (utcDate.getUTCMonth() + 1 !== month || utcDate.getUTCDate() !== day) return null;
+    from = localMidnight(year, month, day, tz);
+  } else if (from.getTime() >= tomorrow.getTime()) {
+    return null;
+  }
+  return { from, to: addLocalDays(from, 1, tz), label: formatDay(from, tz) };
+}
 
 /**
  * Resolve date references in a user message to concrete local-day windows.
@@ -148,6 +173,28 @@ export function resolveTimeRefs(text: string, now: Date, tz: string): TimeWindow
       out.push({ from, to, label: `${formatDay(from, tz)} to ${formatDay(addLocalDays(to, -1, tz), tz)}` });
       rest = rest.replace(re, " ");
     }
+  }
+
+  // chrono-node versions vary in how confidently they parse day-first forms;
+  // resolve these explicitly so ordinal and abbreviated month names are stable.
+  const datePatterns = [
+    new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(${MONTH_NAME})\\.?[,]?\\s*(\\d{4})?\\b`, "gi"),
+    new RegExp(`\\b(${MONTH_NAME})\\s+(\\d{1,2})(?:st|nd|rd|th)?[,]?\\s*(\\d{4})?\\b`, "gi"),
+  ];
+  for (const [patternIndex, pattern] of datePatterns.entries()) {
+    rest = rest.replace(pattern, (match, first: string, second: string, third: string | undefined) => {
+      const day = Number(patternIndex === 0 ? first : second);
+      const monthName = patternIndex === 0 ? second : first;
+      const yearText = third;
+      const window = explicitDateWindow(day, monthName, yearText, now, tz);
+      if (window && !out.some((existing) => existing.from.getTime() === window.from.getTime())) out.push(window);
+      return " ";
+    });
+  }
+  if (out.length && /\b(?:still\s+)?(?:correct|true|valid|right|accurate)\s+today\b/i.test(rest)) {
+    // In "is the old answer still correct today?", today is the verification
+    // horizon, not another conversation date to recall.
+    rest = rest.replace(/\btoday\b/gi, " ");
   }
 
   const results = chrono.parse(rest, { instant: now, timezone: tzOffsetMinutes(now, tz) }, { forwardDate: false });
