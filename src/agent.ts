@@ -262,6 +262,31 @@ export async function runTurn(deps: AgentDeps, input: TurnInput, emit: (e: Agent
 
 const SMALL_TALK = /^(hi|hello|hey|good morning|good afternoon|good evening|thanks|thank you|bye|goodbye)[!. ]*$/i;
 const PAST_CHAT_CUE = /\b(?:what did (?:i|we) ask|did i ask|have i asked|i asked(?: you)?|what did you (?:say|tell|recommend)|we (?:discussed|talked|covered|shortlisted)|you (?:said|told|recommended|suggested|mentioned)|earlier|last time|previous(?:ly)? (?:conversation|chat|question|answer|asked|discussed)|remember|past conversation|our conversation|our chat|that answer|your answer|still (?:correct|true|valid|right|accurate)|those (?:options|tools))\b/i;
+const BARE_TEMPORAL_RECALL = /^\s*(?:(?:on|about)\s+)?(?:(?:last|this)\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|week|month|yesterday|\d{1,2}(?:st|nd|rd|th)?\s+[a-z]+)(?:\s+\d{4})?\s*[?!.]*\s*$/i;
+const CURRENT_UPDATE_CUE = /\b(?:still correct|still true|still valid|still right|changed|change|latest|now|update|updated|current|verify|verified|verification|since then)\b/i;
+
+function oneSentenceSnippet(text: string, maxChars = 260): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  const first = clean.match(/^(.+?[.!?])(?:\s|$)/)?.[1] ?? clean;
+  if (first.length <= maxChars) return first;
+  const clipped = first.slice(0, maxChars - 1);
+  const boundary = clipped.lastIndexOf(" ");
+  return `${clipped.slice(0, boundary > maxChars * 0.6 ? boundary : clipped.length).trimEnd()}…`;
+}
+
+function cleanEarlierAnswer(text: string): string {
+  const lines = text.replace(/^\s*\[No-Key Mode\]\s*/i, "")
+    .replace(/\[No-Key Mode\]/gi, "")
+    .replace(/\[(?:\d{1,2})\]/g, "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !/^(?:from your stored conversations:|live web results:|sources from that answer:)/i.test(line));
+  const clean = (lines.find((line) => /^earlier answer:/i.test(line)) ?? lines[0] ?? "")
+    .replace(/^(?:[-*]\s*)?earlier answer:\s*/i, "")
+    .replace(/\s+/g, " ").trim();
+  return clean.length > 160 ? `${clean.slice(0, 159).trimEnd()}…` : clean;
+}
 
 export function normalizeNoKeyQuery(message: string): string {
   let query = message.trim()
@@ -284,7 +309,8 @@ export async function runGroundedTurn(deps: AgentDeps, input: TurnInput, emit: (
     const now = deps.now?.() ?? new Date();
     const turns = await deps.memory.load(input.userId);
     const exchanges = toExchanges(turns, MAX_RECALL_EXCHANGES);
-    const asksPastChat = PAST_CHAT_CUE.test(input.message);
+    const asksPastChat = PAST_CHAT_CUE.test(input.message) || BARE_TEMPORAL_RECALL.test(input.message);
+    const memoryOnlyQuery = asksPastChat && !CURRENT_UPDATE_CUE.test(input.message);
     const rec: Recall = asksPastChat
       ? recall({ exchanges, message: input.message, now, tz: input.tz, currentThreadId: input.threadId })
       : { exchanges: [], windows: [], reason: "none" };
@@ -302,7 +328,8 @@ export async function runGroundedTurn(deps: AgentDeps, input: TurnInput, emit: (
     const registry = new SourceRegistry();
     let hits: Awaited<ReturnType<SearchProvider["search"]>> = [];
     let searchError = "";
-    if (!SMALL_TALK.test(input.message.trim())) {
+    const shouldSearch = !SMALL_TALK.test(input.message.trim()) && !memoryOnlyQuery;
+    if (shouldSearch) {
       const query = normalizeNoKeyQuery(input.message).slice(0, 300);
       emit({ type: "status", text: `Searching: ${query}` });
       try {
@@ -321,8 +348,8 @@ export async function runGroundedTurn(deps: AgentDeps, input: TurnInput, emit: (
       for (const exchange of recalled) {
         parts.push(`- ${formatStamp(exchange.ts, input.tz)}: You asked “${exchange.user.text.slice(0, 350)}”.`);
         if (exchange.assistant) {
-          const excerpt = exchange.assistant.text.replace(/\[\d{1,2}\]/g, "").slice(0, 700);
-          parts.push(`  Earlier answer: ${excerpt}`);
+          const excerpt = cleanEarlierAnswer(exchange.assistant.text);
+          if (excerpt) parts.push(`  Earlier answer: ${excerpt}`);
           const refs: number[] = [];
           for (const source of exchange.assistant.sources ?? []) {
             try { refs.push(registry.add({ title: source.title, url: source.url, content: "", published: source.published }).n); } catch { /* Skip invalid legacy source links. */ }
@@ -331,25 +358,28 @@ export async function runGroundedTurn(deps: AgentDeps, input: TurnInput, emit: (
         }
       }
     } else if (asksPastChat) {
-      parts.push("I found no stored conversation matching that reference.");
+      const range = rec.windows.map((window) => window.label).join(", ");
+      parts.push(range ? `I found no stored conversation for ${range}.` : "I found no stored conversation matching that reference.");
     }
     if (hits.length) {
       parts.push("Live web results:");
       for (const hit of hits.slice(0, 5)) {
         const source = registry.list.find((s) => s.url === hit.url);
-        if (source) parts.push(`- ${hit.title}: ${hit.content}${hit.content ? " " : ""}[${source.n}]`);
+        const snippet = oneSentenceSnippet(hit.content);
+        const title = hit.title.replace(/\s+/g, " ").trim();
+        if (source && snippet) parts.push(`- **${title}**: ${snippet} [${source.n}]`);
       }
     } else if (searchError) parts.push(searchError);
     if (SMALL_TALK.test(input.message.trim())) {
       parts.push("Hello! I can look up current information and recall conversations saved in this browser session. Add an LLM key above for more fluent synthesis.");
-    } else if (!hits.length && !searchError) parts.push("No matching live web snippets were found for this query.");
+    } else if (shouldSearch && !hits.length && !searchError) parts.push("No matching live web snippets were found for this query.");
     if (registry.list.length) emit({ type: "sources", sources: registry.list });
     const answer = parts.join("\n\n");
     emit({ type: "delta", text: answer });
     await deps.memory.append(input.userId, [{
       id: randomUUID(), requestId, ts: (deps.now?.() ?? new Date()).toISOString(), threadId: input.threadId,
       role: "assistant", text: answer, sources: registry.list,
-      searches: SMALL_TALK.test(input.message.trim()) ? [] : [normalizeNoKeyQuery(input.message).slice(0, 300)],
+      searches: shouldSearch ? [normalizeNoKeyQuery(input.message).slice(0, 300)] : [],
     }]);
     emit({ type: "done", ms: Date.now() - started });
     return answer;
