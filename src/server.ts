@@ -3,7 +3,7 @@ import express from "express";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createLLM, runTurn, type AgentEvent } from "./agent.ts";
+import { createLLM, createOllamaLLM, runGroundedTurn, runTurn, type AgentEvent, type LLM } from "./agent.ts";
 import { MemoryStore, isSafeId } from "./memory.ts";
 import { createSearchProvider } from "./search.ts";
 import { validTimeZone } from "./time.ts";
@@ -17,6 +17,7 @@ const MODEL = process.env.MODEL || (serverProvider === "openai" ? "gpt-4o-mini" 
 const DATA_DIR = path.resolve(process.env.DATA_DIR || "./data");
 const MAX_ROUNDS = Math.max(2, Number(process.env.MAX_ROUNDS ?? 4));
 const MAX_MESSAGE_CHARS = 4000;
+const OLLAMA_MODEL = process.env.OLLAMA_MODEL;
 const SESSION_COOKIE = "minimi_session";
 const SESSION_SECRET = process.env.SESSION_SECRET || randomBytes(32).toString("hex");
 if (!process.env.SESSION_SECRET) console.warn("SESSION_SECRET is unset; sessions will be invalidated when the server restarts.");
@@ -77,6 +78,16 @@ const deps = {
   config: { model: MODEL, maxRounds: MAX_ROUNDS, maxTokens: 2000 },
 };
 
+async function availableOllamaModel(): Promise<string | null> {
+  try {
+    const response = await fetch("http://localhost:11434/api/tags", { signal: AbortSignal.timeout(1200) });
+    if (!response.ok) return null;
+    const json: any = await response.json();
+    const first = json.models?.[0]?.name;
+    return OLLAMA_MODEL || (typeof first === "string" ? first : null);
+  } catch { return null; }
+}
+
 const app = express();
 app.use(express.json({ limit: "50kb" }));
 app.use(express.static(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "public")));
@@ -85,8 +96,9 @@ app.get("/api/health", (_req, res) => {
   res.json({ ok: true, model: MODEL, keys: { anthropic: !!process.env.ANTHROPIC_API_KEY, tavily: !!process.env.TAVILY_API_KEY } });
 });
 
-app.get("/api/config", (_req, res) => {
-  res.json({ hasServerKey, searchMode });
+app.get("/api/config", async (_req, res) => {
+  const localModel = hasServerKey ? null : await availableOllamaModel();
+  res.json({ hasServerKey, searchMode, runtimeMode: hasServerKey ? "cloud" : localModel ? "ollama" : "extractive" });
 });
 
 app.get("/api/thread", async (req, res) => {
@@ -112,7 +124,6 @@ app.post("/api/chat", async (req, res) => {
   if (headerKey && headerKey.length > 512) return void res.status(400).json({ error: "API key is too long" });
   if (headerKey && !["anthropic", "openai", "gemini"].includes(provider ?? ""))
     return void res.status(400).json({ error: "Choose Anthropic, OpenAI, or Gemini for this key" });
-  if (!headerKey && !hasServerKey) return void res.status(401).json({ error: "Add a temporary API key in the banner to chat" });
   if (activeUsers.has(userId)) return void res.status(429).json({ error: "a chat request is already in progress" });
   if (!rateLimit(userId, res)) return;
   activeUsers.add(userId);
@@ -131,12 +142,16 @@ app.post("/api/chat", async (req, res) => {
   res.on("close", () => ac.abort());
 
   try {
-    await runTurn(
-      deps,
-      { userId, threadId, message: message.trim(), tz: validTimeZone(tz) ? tz : "UTC", signal: ac.signal,
-        ...(headerKey ? { llm: createLLM(provider as "anthropic" | "openai" | "gemini", headerKey) } : {}) },
-      send,
-    );
+    let selectedLLM: LLM | undefined;
+    if (headerKey) selectedLLM = createLLM(provider as "anthropic" | "openai" | "gemini", headerKey);
+    else if (hasServerKey) selectedLLM = deps.llm;
+    else {
+      const localModel = await availableOllamaModel();
+      if (localModel) selectedLLM = createOllamaLLM(localModel);
+    }
+    const input = { userId, threadId, message: message.trim(), tz: validTimeZone(tz) ? tz : "UTC", signal: ac.signal };
+    if (selectedLLM) await runTurn(deps, { ...input, llm: selectedLLM }, send);
+    else await runGroundedTurn(deps, input, send);
   } catch (e: any) {
     if (!ac.signal.aborted) {
       console.error("turn failed:", e?.message ?? e);

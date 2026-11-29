@@ -61,7 +61,7 @@
 <body>
 <header><b>Chat agent</b><button class="ghost" id="new">New chat</button></header>
 <section id="key-banner" hidden><div class="key-inner">
-  <div><strong>No server API key is configured.</strong> Add a temporary key for this browser tab to chat. It stays in session storage and is sent only with chat requests.</div>
+  <div><strong id="mode-label">Running in zero-key mode (live web search + memory active, extractive answers).</strong> Optionally paste an Anthropic / OpenAI / Gemini key for full LLM synthesis. It stays in session storage and is sent only with chat requests.</div>
   <div class="key-controls">
     <select id="key-provider" aria-label="API key provider"><option value="anthropic">Anthropic</option><option value="openai">OpenAI</option><option value="gemini">Gemini</option></select>
     <input id="api-key" type="password" placeholder="Paste API key" autocomplete="off" spellcheck="false">
@@ -231,9 +231,11 @@ async function loadConfig() {
     hasServerKey = !!config.hasServerKey;
     $("key-banner").hidden = hasServerKey;
     if (!hasServerKey) {
+      if (config.runtimeMode === "ollama") $("mode-label").textContent = "Running with local Ollama (live web search + memory active).";
       const key = tabStore.get("llm-api-key");
       const provider = tabStore.get("llm-provider") || "anthropic";
       $("key-provider").value = provider;
+      if (key) $("mode-label").textContent = `Temporary ${provider} key selected for full LLM synthesis.`;
       $("key-status").textContent = `${config.searchMode === "keyless" ? "Web search is ready with keyless DuckDuckGo. " : "Web search API is configured. "}${key ? `A temporary ${provider} key is saved for this tab.` : "Your temporary key will not be written to disk."}`;
     }
   } catch { /* The chat page remains usable if config discovery fails. */ }

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { MAX_RECALL_EXCHANGES, MemoryStore, recall, renderMemory, toExchanges, withUserLock, type SourceRef } from "./memory.ts";
 import { INSTRUCTIONS, dynamicContext } from "./prompt.ts";
 import { SEARCH_TOOL, SourceRegistry, formatResults, type SearchProvider } from "./search.ts";
-import { formatDay } from "./time.ts";
+import { formatDay, formatStamp } from "./time.ts";
 
 /**
  * One agent loop, no router, no planner:
@@ -176,6 +176,59 @@ export function createLLM(provider: LLMProvider, apiKey: string, fetchImpl?: typ
   return anthropicLLM(new Anthropic({ apiKey }));
 }
 
+export function createOllamaLLM(model: string, baseUrl = "http://localhost:11434", fetchImpl: typeof fetch = fetch): LLM {
+  return {
+    async stream(params, onText, signal) {
+      const messages: any[] = [{ role: "system", content: params.system.map((b) => b.text).join("\n\n") }];
+      for (const message of params.messages as any[]) {
+        const blocks = Array.isArray(message.content) ? message.content : [{ type: "text", text: message.content }];
+        if (message.role === "assistant") {
+          const text = blocks.filter((b: any) => b.type === "text").map((b: any) => b.text).join("");
+          const tool_calls = blocks.filter((b: any) => b.type === "tool_use").map((b: any) => ({
+            function: { name: b.name, arguments: b.input ?? {} },
+          }));
+          messages.push({ role: "assistant", content: text, ...(tool_calls.length ? { tool_calls } : {}) });
+        } else {
+          for (const block of blocks) {
+            if (block.type === "tool_result") messages.push({ role: "tool", content: typeof block.content === "string" ? block.content : JSON.stringify(block.content) });
+            else if (block.type === "text") messages.push({ role: "user", content: block.text });
+          }
+        }
+      }
+      const tools = params.tools.map((tool: any) => ({ type: "function", function: { name: tool.name, description: tool.description, parameters: tool.input_schema } }));
+      const response = await fetchImpl(`${baseUrl.replace(/\/$/, "")}/api/chat`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model, messages, tools: params.tool_choice?.type === "none" ? [] : tools, stream: true }), signal,
+      });
+      if (!response.ok || !response.body) throw new Error(`Ollama returned ${response.status}`);
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "", text = "";
+      const calls: any[] = [];
+      const handleLine = (line: string) => {
+        if (!line.trim()) return;
+        const chunk = JSON.parse(line);
+        const message = chunk.message ?? {};
+        if (message.content) { text += message.content; onText(message.content); }
+        for (const call of message.tool_calls ?? []) calls.push(call);
+      };
+      while (true) {
+        const { done, value } = await reader.read();
+        buffer += decoder.decode(value, { stream: !done });
+        const lines = buffer.split("\n"); buffer = lines.pop() ?? "";
+        for (const line of lines) handleLine(line);
+        if (done) break;
+      }
+      if (buffer.trim()) handleLine(buffer);
+      const content: any[] = text ? [{ type: "text", text }] : [];
+      for (const [i, call] of calls.entries()) {
+        content.push({ type: "tool_use", id: `ollama_${i}_${randomUUID()}`, name: call.function?.name, input: call.function?.arguments ?? {} });
+      }
+      return { content, stop_reason: calls.length ? "tool_use" : "end_turn" } as unknown as Anthropic.Message;
+    },
+  };
+}
+
 export type AgentEvent =
   | { type: "status"; text: string }
   | { type: "delta"; text: string }
@@ -205,6 +258,83 @@ const HISTORY_CHARS = 4000;
 
 export async function runTurn(deps: AgentDeps, input: TurnInput, emit: (e: AgentEvent) => void): Promise<string> {
   return withUserLock(input.userId, () => runTurnLocked(deps, input, emit));
+}
+
+const SMALL_TALK = /^(hi|hello|hey|good morning|good afternoon|good evening|thanks|thank you|bye|goodbye)[!. ]*$/i;
+
+/** No-key answer path: it still runs app-owned memory recall and live search, then cites retrieved material. */
+export async function runGroundedTurn(deps: AgentDeps, input: TurnInput, emit: (e: AgentEvent) => void): Promise<string> {
+  return withUserLock(input.userId, async () => {
+    const started = Date.now();
+    const now = deps.now?.() ?? new Date();
+    const turns = await deps.memory.load(input.userId);
+    const exchanges = toExchanges(turns, MAX_RECALL_EXCHANGES);
+    const rec = recall({ exchanges, message: input.message, now, tz: input.tz, currentThreadId: input.threadId });
+    if (rec.reason !== "none") {
+      emit({ type: "status", text: rec.exchanges.length ? `Recalled ${rec.exchanges.length} earlier exchange${rec.exchanges.length === 1 ? "" : "s"}` : "No stored conversation found for that date" });
+    }
+
+    const requestId = randomUUID();
+    await deps.memory.append(input.userId, [{ id: randomUUID(), requestId, ts: now.toISOString(), threadId: input.threadId, role: "user", text: input.message }]);
+
+    const registry = new SourceRegistry();
+    let hits: Awaited<ReturnType<SearchProvider["search"]>> = [];
+    let searchError = "";
+    if (!SMALL_TALK.test(input.message.trim())) {
+      const query = input.message.trim().slice(0, 300);
+      emit({ type: "status", text: `Searching: ${query}` });
+      try {
+        hits = await deps.search.search({ query }, input.signal);
+        formatResults({ query }, hits, registry);
+        if (registry.list.length) emit({ type: "sources", sources: registry.list });
+      } catch (error: any) {
+        if (input.signal?.aborted) throw error;
+        searchError = "Live search was unavailable for this turn.";
+      }
+    }
+
+    const parts = ["[No-Key Mode]"];
+    const recalled = rec.exchanges.length
+      ? rec.exchanges.slice(-3)
+      : exchanges.filter((exchange) => exchange.threadId === input.threadId && exchange.assistant).slice(-3);
+    if (recalled.length) {
+      parts.push("From your stored conversations:");
+      for (const exchange of recalled) {
+        parts.push(`- ${formatStamp(exchange.ts, input.tz)}: You asked “${exchange.user.text.slice(0, 350)}”.`);
+        if (exchange.assistant) {
+          const excerpt = exchange.assistant.text.replace(/\[\d{1,2}\]/g, "").slice(0, 700);
+          parts.push(`  Earlier answer: ${excerpt}`);
+          const refs: number[] = [];
+          for (const source of exchange.assistant.sources ?? []) {
+            try { refs.push(registry.add({ title: source.title, url: source.url, content: "", published: source.published }).n); } catch { /* Skip invalid legacy source links. */ }
+          }
+          if (refs.length) parts.push(`  Sources from that answer: ${refs.map((n) => `[${n}]`).join(" ")}`);
+        }
+      }
+    } else if (rec.windows.length) {
+      parts.push(`I found no stored conversation for ${rec.windows.map((w) => w.label).join(", ")}.`);
+    }
+    if (hits.length) {
+      parts.push("Live web results:");
+      for (const hit of hits.slice(0, 5)) {
+        const source = registry.list.find((s) => s.url === hit.url);
+        if (source) parts.push(`- ${hit.title}: ${hit.content}${hit.content ? " " : ""}[${source.n}]`);
+      }
+    } else if (searchError) parts.push(searchError);
+    if (SMALL_TALK.test(input.message.trim())) {
+      parts.push("Hello! I can look up current information and recall conversations saved in this browser session. Add an LLM key above for more fluent synthesis.");
+    } else if (!hits.length && !searchError) parts.push("No matching live web snippets were found for this query.");
+    if (registry.list.length) emit({ type: "sources", sources: registry.list });
+    const answer = parts.join("\n\n");
+    emit({ type: "delta", text: answer });
+    await deps.memory.append(input.userId, [{
+      id: randomUUID(), requestId, ts: (deps.now?.() ?? new Date()).toISOString(), threadId: input.threadId,
+      role: "assistant", text: answer, sources: registry.list,
+      searches: SMALL_TALK.test(input.message.trim()) ? [] : [input.message.trim().slice(0, 300)],
+    }]);
+    emit({ type: "done", ms: Date.now() - started });
+    return answer;
+  });
 }
 
 async function runTurnLocked(deps: AgentDeps, input: TurnInput, emit: (e: AgentEvent) => void): Promise<string> {

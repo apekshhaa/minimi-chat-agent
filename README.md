@@ -9,9 +9,9 @@ git clone <repository-url> minimi-chat-agent
 cd minimi-chat-agent && npm install && npm start
 ```
 
-Open http://localhost:3000. Web search works out of the box with keyless DuckDuckGo; Tavily or Brave is used automatically when `TAVILY_API_KEY` or `BRAVE_API_KEY` is configured.
+Open http://localhost:3000. `npm install && npm start` is playable immediately with zero API keys: DuckDuckGo provides live web search and the app's temporal memory provides recall. If Ollama is already running on `http://localhost:11434`, the app uses it automatically; otherwise it produces clearly tagged, cited extractive answers.
 
-The app needs an LLM key to generate answers. Export any one of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` before `npm start`, or paste a key into the page. A pasted key is kept only in that browser tab's `sessionStorage` and sent in the request header; it is not saved to disk.
+Add any of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` in the shell or `.env` to upgrade to full LLM synthesis. A temporary key can also be entered in the page; it is kept only in that browser tab's `sessionStorage` and sent in the request header, never written to disk.
 
 Optional `.env` configuration (copy `.env.example` if needed):
 
@@ -31,7 +31,7 @@ Browser sessions receive a signed cookie and cannot select another user's memory
 
 | File | Job |
 |---|---|
-| `src/agent.ts` | The loop: recall, context, model, parallel tool calls, persist |
+| `src/agent.ts` | Cloud/local LLM loop, no-key grounded answers, recall, parallel search, persist |
 | `src/memory.ts` | Append-only log, date and lexical recall, memory rendering |
 | `src/time.ts` | Timezone-safe date resolution ("last Tuesday" to a day window) |
 | `src/search.ts` | Search tool, Tavily/Brave/DuckDuckGo providers, caching, URL validation, source numbering |
@@ -48,4 +48,4 @@ npm run typecheck
 
 ## Config
 
-`MODEL` (provider-appropriate default), `PORT`, `DATA_DIR`, `MAX_ROUNDS`, `SESSION_SECRET`, `RATE_LIMIT_MAX`, and `RATE_LIMIT_WINDOW_MS`. Search uses DuckDuckGo when neither search API key is set. See `.env.example`.
+`MODEL` (provider-appropriate default), `OLLAMA_MODEL`, `PORT`, `DATA_DIR`, `MAX_ROUNDS`, `SESSION_SECRET`, `RATE_LIMIT_MAX`, and `RATE_LIMIT_WINDOW_MS`. Search uses DuckDuckGo when neither search API key is set. See `.env.example`.

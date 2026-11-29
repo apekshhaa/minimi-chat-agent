@@ -42,6 +42,12 @@ message ─► recall memory ─► build context ─► model ◄──► web_
 - Turns are serialized per user. User and assistant records share a `requestId`, so exchange pairing does not depend on adjacent log rows. JSONL writes complete before the in-memory cache is updated.
 - Search source URLs are restricted to `http:` and `https:` before reaching the model or UI. Per-user sliding-window rate limits and one active chat stream per user bound request load. Recall ranks at most the latest 500 exchanges while the full append-only log remains on disk.
 
+## Zero-key operation
+
+- Every chat request resolves providers in this order: a server or request-header Anthropic/OpenAI/Gemini key, a reachable local Ollama instance, then built-in grounded extractive mode.
+- Extractive mode still runs temporal memory recall and live DuckDuckGo search, streams status, source, answer, and completion SSE events, and builds a `[No-Key Mode]` response from timestamped stored turns and sanitized, cited search snippets. It does not claim model synthesis.
+- The UI key banner is an optional upgrade. A pasted key is held in tab-scoped `sessionStorage` and sent only in the chat request header.
+
 ## With another week
 
 1. **Claim ledger.** At answer time, extract (entity, attribute, value, source, date) tuples. "What changed?" becomes a structured diff instead of re-reading prose.
