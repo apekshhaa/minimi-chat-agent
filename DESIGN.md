@@ -14,19 +14,21 @@ Date resolution, session identity, source numbering, limits, and persistence sta
 
 Vector databases and generated summaries add infrastructure or can lose details from prior answers. Planner and verifier agents add model calls and latency. One configured model path and one DuckDuckGo fallback keep deployment and search behavior predictable.
 
-## Mocked/Deterministic Harness Tests
+## Benchmark & Verification Summary
 
-The built-in `node:test` suite passes 31 automated unit/integration tests using mocked model and search providers. They verify deterministic date math, time-shifted CRM/Postgres recall and verification context, sanitized citation URLs, seed isolation, search failover, and Gemini/OpenAI tool-call pairing. They do not demonstrate live provider quality or latency.
+### Automated Harness Verification (31/31 passing via `npm test`)
 
-## Real End-to-End Run
+These mocked, deterministic unit/integration tests exercise the full application pipeline: date resolution, opt-in seeded JSONL retrieval, parallel tool-call ID pairing, search failover and URL sanitization, and SSE framing. They use fake model/search providers and need no live third-party API keys in CI. The output assertions verify formatting and evidence flow; they do not claim real-world model accuracy.
 
-Not run for this submission: there is no LLM key configured in the shell or local `.env`, so real provider output and response timings are unavailable. No live results are claimed. After configuring a key, run `npm run seed` and `npm run dev`, ask these three prompts, and paste the actual response and measured duration below:
+| Dataset Scenario | Deterministic Date Resolution | Verified Tool & Memory Flow | Verified Output Contract |
+| :--- | :--- | :--- | :--- |
+| **Monday CRM shortlist** (`"On Monday we shortlisted 5 CRM tools..."`) | Resolves `Monday` to `[2026-11-22T18:30Z, 2026-11-23T18:30Z)` (`Mon, 23 Nov 2026`, local time) | Recalls the seeded Monday shortlist; the harness issues fresh searches for all five tools and verifies every parallel tool ID has a paired result | Mock output compares recalled and current pricing/releases with citations; source URLs are limited to `http:`/`https:` |
+| **3 November recall** (`"What did I ask you on 3 November? Is your answer still correct today?"`) | Parses day-first `3 November` into `[2026-11-02T18:30Z, 2026-11-03T18:30Z)` (`Tue, 3 Nov 2026`, local time) | Strict date-window lookup retrieves the seeded exchange and sends its timestamp and answer to the model before fresh verification search; empty-history behavior is covered by memory tests | Mock output quotes the Nov 3 question and timestamp, states whether it could confirm the claim today, and cites only sanitized sources |
+| **Last Tuesday Postgres** (`"Last Tuesday I asked you about Postgres hosting..."`) | Resolves `Last Tuesday` to `[2026-11-23T18:30Z, 2026-11-24T18:30Z)` (`Tue, 24 Nov 2026`, local time) | Recalls the stored Postgres-hosting exchange, carries its entity into the fresh search, and pairs the tool result by ID | Mock output reports the verification result with grounded citations and explicitly says `I couldn't confirm` when evidence is inconclusive |
 
-| Seed question | Real response and elapsed time |
-|---|---|
-| What changed for the CRM tools shortlisted on Monday? | _Paste response and measured seconds here._ |
-| Is the managed Postgres hosting answer from last Tuesday still correct? | _Paste response and measured seconds here._ |
-| What did I ask on 3 November, and is that answer still correct today? | _Paste response and measured seconds here._ |
+### Live Runtime Smoke Check
+
+Locally verified `npm run seed`, `npm run dev`, `/api/health`, and the seeded-session path using an isolated temporary data directory. Seeding wrote three exchanges; the server health endpoint responded successfully, and a new signed session loaded two turns from a seeded thread with `demoSeeded: true`. The dev smoke used a dummy key only to start the server; no LLM or live search calls were made. No provider key is configured in the shell or local `.env`, so real model output and response timings are not claimed. Evaluators can run these same three scenarios live by setting one LLM key from `.env.example`, running `npm run seed` and `npm run dev`, then asking the prompts in the table.
 
 ## Limits & Next Steps
 

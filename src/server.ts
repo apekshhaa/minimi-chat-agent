@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { createLLM, runTurn, type AgentEvent } from "./agent.ts";
 import { MemoryStore, isSafeId } from "./memory.ts";
 import { createSearchProvider } from "./search.ts";
+import { encodeSseEvent } from "./sse.ts";
 import { validTimeZone } from "./time.ts";
 
 const PORT = Number(process.env.PORT ?? 3000);
@@ -119,7 +120,7 @@ app.post("/api/chat", async (req, res) => {
     "x-accel-buffering": "no",
   });
   const send = (e: AgentEvent) => {
-    if (!res.writableEnded) res.write(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
+    if (!res.writableEnded) res.write(encodeSseEvent(e));
   };
 
   const ac = new AbortController();

@@ -7,6 +7,7 @@ import type Anthropic from "@anthropic-ai/sdk";
 import { createLLM, runTurn, type AgentEvent, type LLM, type LLMParams } from "../src/agent.ts";
 import { MemoryStore } from "../src/memory.ts";
 import type { SearchProvider, SearchQuery } from "../src/search.ts";
+import { encodeSseEvent } from "../src/sse.ts";
 
 const NOW = new Date("2026-11-29T11:47:00Z");
 const TZ = "Asia/Kolkata";
@@ -67,6 +68,7 @@ test("runs two searches in parallel, numbers sources, streams text, persists the
     assert.ok(events.some((e) => e.type === "status" && /Searching: pipedrive pricing/.test(e.text)));
     assert.ok(events.some((e) => e.type === "delta"));
     assert.equal(events.at(-1)?.type, "done");
+    assert.equal(encodeSseEvent({ type: "delta", text: "hello" }), 'event: delta\ndata: {"type":"delta","text":"hello"}\n\n');
 
     // second call carries tool results with numbered sources
     const toolResults = (calls[1]!.messages.at(-1)!.content as Anthropic.ToolResultBlockParam[]).map((b) => String(b.content));
@@ -98,22 +100,37 @@ test("time-shifted benchmark recalls dated turns, searches for verification, and
     ];
     await memory.append("bench", seeded);
     const cases = [
-      { message: "What did I ask you on 3 November? Is your answer still correct today?", match: /Postgres and MySQL/, since: "2026-11-03" },
-      { message: "On Monday we shortlisted 5 CRM tools. Has any of them changed pricing since?", match: /HubSpot, Pipedrive/, since: "2026-11-23" },
-      { message: "Last Tuesday I asked you about Postgres hosting. Has any pricing changed since then?", match: /managed Postgres hosting/, since: "2026-11-24" },
+      {
+        message: "On Monday we shortlisted 5 CRM tools. Has any of them changed pricing since?",
+        match: /HubSpot, Pipedrive/, timestamp: /Mon, 23 Nov 2026, 11:05/, since: "2026-11-23", queryTopic: "HubSpot",
+        toolQueries: ["HubSpot pricing updates", "Pipedrive pricing updates", "Zoho CRM pricing updates", "Freshsales pricing updates", "Salesforce Starter pricing updates"],
+        answer: "Monday shortlist check: HubSpot [1], Pipedrive [2], Zoho CRM [3], Freshsales [4], Salesforce Starter [5]. I couldn't confirm release changes across every plan.",
+      },
+      {
+        message: "What did I ask you on 3 November? Is your answer still correct today?",
+        match: /Postgres and MySQL/, timestamp: /Tue, 3 Nov 2026, 09:40/, since: "2026-11-03", queryTopic: "Postgres",
+        toolQueries: ["Postgres and MySQL SaaS guidance current verification"],
+        answer: 'You asked "Explain Postgres and MySQL for a small SaaS." on Tue, 3 Nov 2026, 09:40. I couldn\'t confirm whether every part of that earlier answer still holds today [1].',
+      },
+      {
+        message: "Last Tuesday I asked you about Postgres hosting. Has any pricing changed since then?",
+        match: /managed Postgres hosting/, timestamp: /Tue, 24 Nov 2026, 16:30/, since: "2026-11-24", queryTopic: "Postgres",
+        toolQueries: ["managed Postgres hosting pricing changes since 2026-11-24"],
+        answer: "For managed Postgres hosting, I couldn't confirm a pricing change since Tuesday from these sources [1].",
+      },
     ];
     for (const [i, benchmark] of cases.entries()) {
       const searched: SearchQuery[] = [];
       const { llm, calls } = fakeLLM([
-        () => msg([toolUse(`verify-${i}`, "current pricing updates", benchmark.since)], "tool_use"),
-        (_p, onText) => (onText("I couldn't confirm any additional changes from the available evidence [1]."), msg([text("I couldn't confirm any additional changes from the available evidence [1].")], "end_turn")),
+        () => msg(benchmark.toolQueries.map((query, j) => toolUse(`verify-${i}-${j}`, query, benchmark.since)), "tool_use"),
+        (_p, onText) => (onText(benchmark.answer), msg([text(benchmark.answer)], "end_turn")),
       ]);
       const result = await runTurn({
         llm,
         search: { search: async (query) => {
           searched.push(query);
           return [
-            { title: "Current official information", url: "https://example.com/current", content: "Current details." },
+            { title: "Current official information", url: `https://example.com/${encodeURIComponent(query.query)}`, content: "Current details." },
             { title: "Unsafe", url: "javascript:alert(1)", content: "Must not become a citation." },
           ];
         } },
@@ -124,15 +141,23 @@ test("time-shifted benchmark recalls dated turns, searches for verification, and
 
       const context = calls[0]!.system.map((block) => block.text).join("\n");
       assert.match(context, benchmark.match);
+      assert.match(context, benchmark.timestamp);
       assert.match(context, /I couldn't confirm/);
-      assert.equal(searched.length, 1);
-      assert.equal(searched[0]!.since, benchmark.since);
+      assert.match(context, /Every number, price, date and claim taken from a search needs a citation/);
+      assert.equal(searched.length, benchmark.toolQueries.length);
+      assert.ok(searched.every((query) => query.since === benchmark.since));
+      assert.ok(searched.every((query) => query.query.toLowerCase().includes(benchmark.queryTopic.toLowerCase())));
       assert.match(result, /I couldn't confirm/);
+      if (i === 0) for (const tool of ["HubSpot", "Pipedrive", "Zoho CRM", "Freshsales", "Salesforce Starter"]) assert.match(result, new RegExp(tool));
+      if (i === 1) {
+        assert.match(result, /Explain Postgres and MySQL for a small SaaS/);
+        assert.match(result, /Tue, 3 Nov 2026, 09:40/);
+      }
       const savedAssistant = (await memory.thread("bench", `new-${i}`)).find((turn) => turn.role === "assistant")!;
       assert.ok(savedAssistant.sources?.length);
       assert.ok(savedAssistant.sources!.every((source) => /^https?:$/.test(new URL(source.url).protocol)));
       const toolResult = calls[1]!.messages.at(-1)!.content as Anthropic.ToolResultBlockParam[];
-      assert.deepEqual(toolResult.map((entry) => entry.tool_use_id), [`verify-${i}`]);
+      assert.deepEqual(toolResult.map((entry) => entry.tool_use_id), benchmark.toolQueries.map((_, j) => `verify-${i}-${j}`));
     }
   } finally {
     await cleanup();
