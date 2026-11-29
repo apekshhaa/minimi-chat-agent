@@ -332,8 +332,17 @@ function explicitPromptTopic(message: string): string {
   for (const term of normalized.match(/[a-z0-9][a-z0-9.+#-]*/gi) ?? []) {
     if (!originalTerms.has(term.toLowerCase())) originalTerms.set(term.toLowerCase(), term);
   }
-  return Array.from(new Set(tokens(normalized).filter((word) => !TOPIC_FILLER.has(word) && !/^\d+$/.test(word))))
-    .map((word) => originalTerms.get(word) ?? word).slice(0, 8).join(" ");
+  const terms = Array.from(new Set(tokens(normalized).filter((word) => !TOPIC_FILLER.has(word) && !/^\d+$/.test(word))))
+    .map((word) => originalTerms.get(word) ?? word);
+  // A few leftover words after removing temporal and conversational filler do
+  // not necessarily name a subject (for example, "shipped something big").
+  // Accept a topic when it contains a recognizable subject noun or a proper
+  // name from the user's prompt; otherwise let the missing-history response
+  // ask for clarification instead of searching the fragment.
+  const subjectNoun = /\b(?:hosting|postgres|database|databases|software|service|services|cloud|email|payments?|analytics|security|framework|frameworks|language|languages|library|libraries|api|apis|model|models|company|companies|provider|providers|platform|platforms|tool|tools|crm|pricing|price|cost|costs|product|products|app|apps|market|markets|stock|stocks|policy|policies|law|laws|weather|election|elections|country|countries|city|cities)\b/i;
+  const properName = terms.some((term) => /^[A-Z][a-z0-9.+#-]*$/.test(term)
+    && !/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)$/i.test(term));
+  return subjectNoun.test(terms.join(" ")) || properName ? terms.slice(0, 8).join(" ") : "";
 }
 
 /** No-key answer path: it still runs app-owned memory recall and live search, then cites retrieved material. */
@@ -365,7 +374,8 @@ export async function runGroundedTurn(deps: AgentDeps, input: TurnInput, emit: (
     if (rec.windows.length && matchingExchanges.length === 0) {
       const range = rec.windows.map((window) => window.label).join(", ");
       const topic = explicitPromptTopic(input.message);
-      const unnamedItems = /\b(?:\d+\s+)?(?:crm\s+)?(?:tools|options|items|vendors|products|apps|platforms)\b/i.test(input.message);
+      const unnamedItems = /\b(?:\d+\s+)?(?:crm\s+)?(?:tools|options|items|vendors|products|apps|platforms)\b/i.test(input.message)
+        || /\b(?:them|those|these)\b/i.test(input.message);
       const canSearchNamedTopic = !!topic && shouldSearchWeb(input.message);
       const registry = new SourceRegistry();
       let noMatchSearches: string[] = [];
@@ -392,7 +402,7 @@ export async function runGroundedTurn(deps: AgentDeps, input: TurnInput, emit: (
         answer = parts.join("\n\n");
       } else {
         const noRecord = unnamedItems
-          ? `I found no stored conversation for ${range}—which specific tools did you shortlist?`
+          ? `I found no stored conversation for ${range}—which specific ${/\bcrm\b/i.test(input.message) ? "CRM tools" : "items"} did you shortlist?`
           : `I found no stored conversation for ${range}.`;
         answer = `[No-Key Mode]\n\n${noRecord}`;
       }
