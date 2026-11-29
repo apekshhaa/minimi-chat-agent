@@ -1,0 +1,10 @@
+node_modules/
+.env
+data/
+*.log
+
+.env
+data/
+node_modules/
+
+.emv

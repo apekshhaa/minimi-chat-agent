@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Chat agent</title>
+<style>
+  :root { --bg:#fafaf9; --fg:#1c1917; --muted:#78716c; --line:#e7e5e4; --card:#fff; --accent:#2563eb; --user:#eff6ff; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#161412; --fg:#f5f5f4; --muted:#a8a29e; --line:#2e2a27; --card:#1d1a18; --accent:#60a5fa; --user:#1e293b; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; height:100dvh; display:flex; flex-direction:column; }
+  header { display:flex; align-items:center; justify-content:space-between; padding:10px 16px; border-bottom:1px solid var(--line); }
+  header b { font-weight:600; }
+  button { font:inherit; cursor:pointer; }
+  .ghost { background:none; border:1px solid var(--line); color:var(--fg); border-radius:8px; padding:5px 10px; }
+  #log { flex:1; overflow-y:auto; padding:20px 16px; }
+  .col { max-width:760px; margin:0 auto; }
+  .msg { margin:0 0 18px; }
+  .msg.user .bubble { background:var(--user); border-radius:14px; padding:9px 13px; display:inline-block; max-width:92%; white-space:pre-wrap; }
+  .msg.user { text-align:right; }
+  .msg.assistant .bubble { background:none; }
+  .bubble p { margin:0 0 .7em; } .bubble p:last-child { margin-bottom:0; }
+  .bubble ul,.bubble ol { margin:.3em 0 .7em; padding-left:1.4em; }
+  .bubble h1,.bubble h2,.bubble h3 { font-size:1em; margin:1em 0 .4em; }
+  .bubble code { background:var(--line); border-radius:4px; padding:1px 4px; font-size:.9em; }
+  .bubble pre { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px; overflow:auto; }
+  .bubble pre code { background:none; padding:0; }
+  .bubble table { border-collapse:collapse; margin:.5em 0 .9em; display:block; overflow-x:auto; }
+  .bubble th,.bubble td { border:1px solid var(--line); padding:5px 9px; text-align:left; vertical-align:top; }
+  .bubble th { background:var(--card); }
+  a { color:var(--accent); }
+  a.cite { text-decoration:none; font-size:.78em; vertical-align:super; padding:0 1px; }
+  .status { color:var(--muted); font-size:13px; margin:2px 0 8px; min-height:1em; }
+  .status.live::before { content:""; display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--accent); margin-right:7px; animation:pulse 1s infinite ease-in-out; }
+  @keyframes pulse { 50% { opacity:.25; } }
+  .sources { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+  .sources a { border:1px solid var(--line); border-radius:999px; padding:2px 9px; font-size:12px; color:var(--muted); text-decoration:none; background:var(--card); }
+  .sources a:hover { color:var(--fg); }
+  .empty { text-align:center; color:var(--muted); margin-top:12vh; }
+  .empty h2 { color:var(--fg); font-weight:600; margin-bottom:4px; }
+  .chips { display:flex; flex-wrap:wrap; gap:8px; justify-content:center; margin-top:18px; }
+  .chips button { background:var(--card); border:1px solid var(--line); color:var(--fg); border-radius:999px; padding:6px 12px; font-size:13px; }
+  form { border-top:1px solid var(--line); padding:12px 16px; }
+  .row { max-width:760px; margin:0 auto; display:flex; gap:8px; align-items:flex-end; }
+  textarea { flex:1; resize:none; font:inherit; color:var(--fg); background:var(--card); border:1px solid var(--line); border-radius:12px; padding:10px 12px; max-height:160px; outline:none; }
+  textarea:focus { border-color:var(--accent); }
+  #send { background:var(--accent); color:#fff; border:0; border-radius:12px; padding:10px 16px; }
+  #send:disabled { opacity:.5; cursor:default; }
+  #key-banner { padding:12px 16px; border-bottom:1px solid var(--line); background:var(--card); }
+  #key-banner[hidden] { display:none; }
+  .key-inner { max-width:760px; margin:0 auto; }
+  .key-controls { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
+  .key-controls input,.key-controls select { font:inherit; color:var(--fg); background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:6px 9px; }
+  .key-controls input { flex:1; min-width:220px; }
+  .key-controls button { background:var(--accent); color:white; border:0; border-radius:8px; padding:6px 12px; }
+  #key-status { color:var(--muted); font-size:13px; }
+</style>
+</head>
+<body>
+<header><b>Chat agent</b><button class="ghost" id="new">New chat</button></header>
+<section id="key-banner" hidden><div class="key-inner">
+  <div><strong>No server API key is configured.</strong> Add a temporary key for this browser tab to chat. It stays in session storage and is sent only with chat requests.</div>
+  <div class="key-controls">
+    <select id="key-provider" aria-label="API key provider"><option value="anthropic">Anthropic</option><option value="openai">OpenAI</option><option value="gemini">Gemini</option></select>
+    <input id="api-key" type="password" placeholder="Paste API key" autocomplete="off" spellcheck="false">
+    <button id="save-key" type="button">Use in this tab</button>
+    <button id="clear-key" class="ghost" type="button">Clear</button>
+  </div>
+  <div id="key-status" role="status"></div>
+</div></section>
+<div id="log"><div class="col" id="msgs"></div></div>
+<form id="form"><div class="row">
+  <textarea id="input" rows="1" placeholder="Ask anything. I search the web when it matters." autofocus></textarea>
+  <button id="send" type="submit">Send</button>
+</div></form>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const store = {
+  get: (k) => { try { return localStorage.getItem(k); } catch { return null; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch {} },
+};
+const tabStore = {
+  get: (k) => { try { return sessionStorage.getItem(k); } catch { return null; } },
+  set: (k, v) => { try { sessionStorage.setItem(k, v); } catch {} },
+  remove: (k) => { try { sessionStorage.removeItem(k); } catch {} },
+};
+const rid = (p) => p + crypto.randomUUID().replace(/-/g, "").slice(0, 20);
+let threadId = store.get("tid") || rid("t_");
+store.set("tid", threadId);
+const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+let hasServerKey = false;
+
+let messages = []; // {role, text, sources, status, live}
+let busy = false;
+
+const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+function safeHref(raw) {
+  try {
+    const url = new URL(raw.trim());
+    return url.protocol === "http:" || url.protocol === "https:" ? url.href : null;
+  } catch { return null; }
+}
+
+function inline(s, sources) {
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+  s = s.replace(/\[(\d{1,2}(?:\s*,\s*\d{1,2})*)\]/g, (m, nums) =>
+    nums.split(",").map((n) => {
+      n = +n.trim();
+      const src = sources[n - 1];
+      const href = src && safeHref(src.url);
+      return href ? `<a class="cite" href="${esc(href)}" target="_blank" rel="noopener" title="${esc(src.title)}">[${n}]</a>` : `[${n}]`;
+    }).join(""));
+  return s;
+}
+
+function md(text, sources) {
+  const blocks = [];
+  text = esc(text).replace(/```[a-z]*\n?([\s\S]*?)```/g, (_, c) => { blocks.push(c); return `\u0000${blocks.length - 1}\u0000`; });
+  const lines = text.split("\n");
+  let out = "", i = 0;
+  while (i < lines.length) {
+    const l = lines[i];
+    const code = l.match(/^\u0000(\d+)\u0000$/);
+    if (code) { out += `<pre><code>${blocks[+code[1]]}</code></pre>`; i++; continue; }
+    if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
+      const cells = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(c.trim(), sources));
+      out += "<table><thead><tr>" + cells(l).map((c) => `<th>${c}</th>`).join("") + "</tr></thead><tbody>";
+      i += 2;
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) { out += "<tr>" + cells(lines[i]).map((c) => `<td>${c}</td>`).join("") + "</tr>"; i++; }
+      out += "</tbody></table>"; continue;
+    }
+    const h = l.match(/^#{1,3}\s+(.*)$/);
+    if (h) { out += `<h3>${inline(h[1], sources)}</h3>`; i++; continue; }
+    if (/^\s*([-*]|\d+\.)\s+/.test(l)) {
+      const ordered = /^\s*\d+\./.test(l);
+      out += ordered ? "<ol>" : "<ul>";
+      while (i < lines.length && /^\s*([-*]|\d+\.)\s+/.test(lines[i])) { out += `<li>${inline(lines[i].replace(/^\s*([-*]|\d+\.)\s+/, ""), sources)}</li>`; i++; }
+      out += ordered ? "</ol>" : "</ul>"; continue;
+    }
+    if (!l.trim()) { i++; continue; }
+    const para = [];
+    while (i < lines.length && lines[i].trim() && !/^\s*([-*]|\d+\.)\s+|^#{1,3}\s|^\s*\|.*\|\s*$|^\u0000\d+\u0000$/.test(lines[i])) { para.push(lines[i]); i++; }
+    out += `<p>${inline(para.join("<br>"), sources)}</p>`;
+  }
+  return out;
+}
+
+const EXAMPLES = [
+  "What changed in managed Postgres pricing this month?",
+  "Compare the latest iPhone and Pixel for photography",
+  "What did I ask you last Tuesday? Is your answer still correct?",
+];
+
+let raf = 0;
+function render() {
+  cancelAnimationFrame(raf);
+  raf = requestAnimationFrame(() => {
+    const root = $("msgs"), log = $("log");
+    const stick = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+    if (!messages.length) {
+      root.innerHTML = `<div class="empty"><h2>What do you want to know?</h2><div>I search the web when it matters, and I remember what you asked and when.</div>
+        <div class="chips">${EXAMPLES.map((e) => `<button type="button">${esc(e)}</button>`).join("")}</div></div>`;
+      root.querySelectorAll(".chips button").forEach((b) => (b.onclick = () => send(b.textContent)));
+      return;
+    }
+    root.innerHTML = messages.map((m) => {
+      if (m.role === "user") return `<div class="msg user"><div class="bubble">${esc(m.text)}</div></div>`;
+      const src = m.sources || [];
+      return `<div class="msg assistant"><div class="status ${m.live ? "live" : ""}">${esc(m.status || "")}</div>` +
+        `<div class="bubble">${md(m.text || "", src)}</div>` +
+        (src.length ? `<div class="sources">${src.map((s) => { const href = safeHref(s.url); if (!href) return ""; let h = new URL(href).hostname.replace(/^www\./, ""); return `<a href="${esc(href)}" target="_blank" rel="noopener" title="${esc(s.title)}">${s.n} ${esc(h)}</a>`; }).join("")}</div>` : "") +
+        `</div>`;
+    }).join("");
+    if (stick) log.scrollTop = log.scrollHeight;
+  });
+}
+
+async function send(text) {
+  text = (text || "").trim();
+  if (!text || busy) return;
+  busy = true; $("send").disabled = true;
+  messages.push({ role: "user", text });
+  const a = { role: "assistant", text: "", sources: [], status: "Thinking", live: true };
+  messages.push(a); render();
+  try {
+    const headers = { "content-type": "application/json" };
+    const temporaryKey = tabStore.get("llm-api-key");
+    if (temporaryKey) {
+      headers["X-LLM-Api-Key"] = temporaryKey;
+      headers["X-LLM-Provider"] = tabStore.get("llm-provider") || "anthropic";
+    }
+    const res = await fetch("/api/chat", { method: "POST", credentials: "same-origin", headers, body: JSON.stringify({ threadId, message: text, tz }) });
+    if (!res.ok || !res.body) throw new Error((await res.json().catch(() => ({}))).error || "Request failed");
+    const reader = res.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) >= 0) {
+        const raw = buf.slice(0, idx); buf = buf.slice(idx + 2);
+        const data = raw.split("\n").find((l) => l.startsWith("data: "));
+        if (!data) continue;
+        const e = JSON.parse(data.slice(6));
+        if (e.type === "delta") { a.text += e.text; a.status = ""; }
+        else if (e.type === "status") a.status = e.text;
+        else if (e.type === "sources") a.sources = e.sources;
+        else if (e.type === "error") { a.text += (a.text ? "\n\n" : "") + "⚠️ " + e.message; a.status = ""; }
+        else if (e.type === "done") a.status = "";
+        render();
+      }
+    }
+  } catch (err) {
+    a.text += (a.text ? "\n\n" : "") + "⚠️ " + (err.message || "Network error");
+  } finally {
+    a.live = false; a.status = a.status === "Thinking" ? "" : a.status;
+    busy = false; $("send").disabled = false; render(); $("input").focus();
+  }
+}
+
+async function loadConfig() {
+  try {
+    const res = await fetch("/api/config", { credentials: "same-origin" });
+    const config = await res.json();
+    hasServerKey = !!config.hasServerKey;
+    $("key-banner").hidden = hasServerKey;
+    if (!hasServerKey) {
+      const key = tabStore.get("llm-api-key");
+      const provider = tabStore.get("llm-provider") || "anthropic";
+      $("key-provider").value = provider;
+      $("key-status").textContent = `${config.searchMode === "keyless" ? "Web search is ready with keyless DuckDuckGo. " : "Web search API is configured. "}${key ? `A temporary ${provider} key is saved for this tab.` : "Your temporary key will not be written to disk."}`;
+    }
+  } catch { /* The chat page remains usable if config discovery fails. */ }
+}
+
+$("save-key").onclick = () => {
+  const key = $("api-key").value.trim();
+  if (!key) { $("key-status").textContent = "Paste an API key first."; return; }
+  tabStore.set("llm-api-key", key);
+  tabStore.set("llm-provider", $("key-provider").value);
+  $("api-key").value = "";
+  $("key-status").textContent = `Temporary ${$("key-provider").value} key saved for this tab only.`;
+};
+$("clear-key").onclick = () => {
+  tabStore.remove("llm-api-key"); tabStore.remove("llm-provider");
+  $("key-status").textContent = "Temporary key cleared.";
+};
+
+async function restore() {
+  try {
+    const r = await fetch(`/api/thread?threadId=${encodeURIComponent(threadId)}`, { credentials: "same-origin" });
+    if (r.ok) messages = (await r.json()).turns.map((t) => ({ role: t.role, text: t.text, sources: t.sources || [] }));
+  } catch {}
+  render();
+}
+
+$("form").onsubmit = (e) => { e.preventDefault(); const v = $("input").value; $("input").value = ""; $("input").style.height = "auto"; send(v); };
+$("input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("form").requestSubmit(); } });
+$("input").addEventListener("input", (e) => { e.target.style.height = "auto"; e.target.style.height = e.target.scrollHeight + "px"; });
+$("new").onclick = () => { if (busy) return; threadId = rid("t_"); store.set("tid", threadId); messages = []; render(); $("input").focus(); };
+restore();
+loadConfig();
+</script>
+</body>
+</html>
