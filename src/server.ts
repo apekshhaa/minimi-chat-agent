@@ -95,7 +95,11 @@ app.get("/api/thread", async (req, res) => {
   const limit = Number.isFinite(requested) ? Math.min(200, Math.max(1, Math.floor(requested))) : 50;
   const turns = await memory.thread(userId, threadId);
   const recent = turns.slice(-limit);
-  res.json({ turns: recent.map((t) => ({ role: t.role, text: t.text, ts: t.ts, sources: t.sources ?? [] })), hasMore: turns.length > recent.length });
+  res.json({
+    turns: recent.map((t) => ({ role: t.role, text: t.text, ts: t.ts, sources: t.sources ?? [] })),
+    hasMore: turns.length > recent.length,
+    demoSeeded: await memory.hasSeededHistory(userId),
+  });
 });
 
 app.post("/api/chat", async (req, res) => {

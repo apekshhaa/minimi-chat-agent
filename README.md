@@ -8,8 +8,7 @@ Built for the minimi hiring challenge. Read [DESIGN.md](./DESIGN.md) for how and
 git clone <repository-url> minimi-chat-agent
 cd minimi-chat-agent
 npm install
-cp .env.example .env
-# Set one LLM API key in .env, then:
+# Copy .env.example to .env using your file manager, set one LLM API key, then:
 npm start
 ```
 
@@ -29,7 +28,7 @@ BRAVE_API_KEY=
 
 ## Memory
 
-Browser sessions receive a signed cookie and cannot select another user's memory. To try the time-shifted benchmark conversations, run `npm run seed` before opening the app. This writes `data/seed.jsonl`; on first use, each signed browser session gets its own private copy in its user log. Later writes stay private to that session. Existing sessions with a log are not reseeded; open a fresh private browser session to try a newly generated seed.
+Browser sessions receive a signed cookie and cannot select another user's memory. A normal `npm run dev` starts with empty memory. Seeding is opt-in: run `npm run seed` before opening the app to write ignored `data/seed.jsonl`. Each new signed browser session gets a private copy in its own history file, and the page shows **Demo seed history loaded (from `npm run seed`)** when that happens. Later writes stay private to that session. Existing sessions with a history file are not reseeded; use a fresh private browser session to try newly generated seed data. The seed file and session histories are local-only and are not committed.
 
 ## Layout
 

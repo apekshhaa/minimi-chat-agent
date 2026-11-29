@@ -38,6 +38,8 @@
   .sources { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
   .sources a { border:1px solid var(--line); border-radius:999px; padding:2px 9px; font-size:12px; color:var(--muted); text-decoration:none; background:var(--card); }
   .sources a:hover { color:var(--fg); }
+  #demo-notice { padding:5px 16px; text-align:center; color:var(--muted); font-size:12px; border-bottom:1px solid var(--line); }
+  #demo-notice[hidden] { display:none; }
   .empty { text-align:center; color:var(--muted); margin-top:12vh; }
   .empty h2 { color:var(--fg); font-weight:600; margin-bottom:4px; }
   .chips { display:flex; flex-wrap:wrap; gap:8px; justify-content:center; margin-top:18px; }
@@ -52,6 +54,7 @@
 </head>
 <body>
 <header><b>Chat agent</b><button class="ghost" id="new">New chat</button></header>
+<div id="demo-notice" hidden>Demo seed history loaded (from <code>npm run seed</code>)</div>
 <div id="log"><div class="col" id="msgs"></div></div>
 <form id="form"><div class="row">
   <textarea id="input" rows="1" placeholder="Ask anything. I search the web when it matters." autofocus></textarea>
@@ -197,7 +200,11 @@ async function send(text) {
 async function restore() {
   try {
     const r = await fetch(`/api/thread?threadId=${encodeURIComponent(threadId)}`, { credentials: "same-origin" });
-    if (r.ok) messages = (await r.json()).turns.map((t) => ({ role: t.role, text: t.text, sources: t.sources || [] }));
+    if (r.ok) {
+      const history = await r.json();
+      messages = history.turns.map((t) => ({ role: t.role, text: t.text, sources: t.sources || [] }));
+      $("demo-notice").hidden = !history.demoSeeded;
+    }
   } catch {}
   render();
 }

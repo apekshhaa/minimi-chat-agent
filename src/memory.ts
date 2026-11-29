@@ -64,11 +64,26 @@ export async function withUserLock<T>(userId: string, fn: () => Promise<T>): Pro
 
 export class MemoryStore {
   private cache = new Map<string, Turn[]>();
+  private seededUsers = new Set<string>();
   constructor(private dir: string, private seedFile?: string) {}
 
   private file(userId: string) {
     if (!isSafeId(userId)) throw new Error("invalid user id");
     return path.join(this.dir, `${userId}.jsonl`);
+  }
+
+  private seedMarker(userId: string) {
+    if (!isSafeId(userId)) throw new Error("invalid user id");
+    return path.join(this.dir, `${userId}.seeded`);
+  }
+
+  private async noteSeeded(userId: string): Promise<void> {
+    try {
+      await fs.writeFile(this.seedMarker(userId), "seed.jsonl\n", { encoding: "utf8", flag: "wx" });
+    } catch (error: any) {
+      if (error?.code !== "EEXIST") throw error;
+    }
+    this.seededUsers.add(userId);
   }
 
   async load(userId: string): Promise<Turn[]> {
@@ -89,11 +104,18 @@ export class MemoryStore {
           } catch (createError: any) {
             if (createError?.code !== "EEXIST") throw createError;
           }
+          await this.noteSeeded(userId);
           raw = await fs.readFile(this.file(userId), "utf8");
         } catch (seedError: any) {
           if (seedError?.code === "ENOENT") raw = "";
           else throw seedError;
         }
+      }
+      try {
+        await fs.access(this.seedMarker(userId));
+        this.seededUsers.add(userId);
+      } catch (error: any) {
+        if (error?.code !== "ENOENT") throw error;
       }
       turns = raw
         .split("\n")
@@ -115,6 +137,11 @@ export class MemoryStore {
     }
     this.cache.set(userId, turns);
     return turns;
+  }
+
+  async hasSeededHistory(userId: string): Promise<boolean> {
+    await this.load(userId);
+    return this.seededUsers.has(userId);
   }
 
   async append(userId: string, newTurns: Turn[]): Promise<void> {

@@ -1,10 +1,4 @@
 node_modules/
 .env
-data/
+/data/
 *.log
-
-.env
-data/
-node_modules/
-
-.emv

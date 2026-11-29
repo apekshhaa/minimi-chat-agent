@@ -81,6 +81,7 @@ test("store persists and reloads", async () => {
     await a.append("u_test", turns.slice(0, 2));
     const b = new MemoryStore(dir);
     assert.equal((await b.load("u_test")).length, 2);
+    assert.equal(await b.hasSeededHistory("u_test"), false);
     await assert.rejects(() => a.load("../etc/passwd"));
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -100,10 +101,13 @@ test("seed history is copied into each new session log without sharing later wri
     const b = new MemoryStore(dataDir, seedFile);
     assert.equal((await a.thread("session-a", "seed-thread")).length, 2);
     assert.equal((await b.thread("session-b", "seed-thread")).length, 2);
+    assert.equal(await a.hasSeededHistory("session-a"), true);
+    assert.equal(await b.hasSeededHistory("session-b"), true);
     await a.append("session-a", [{ id: "new", requestId: "new", ts: NOW.toISOString(), threadId: "new-thread", role: "user", text: "private follow-up" }]);
 
     assert.equal((await new MemoryStore(dataDir, seedFile).load("session-a")).length, 3);
     assert.equal((await new MemoryStore(dataDir, seedFile).load("session-b")).length, 2);
+    assert.equal(await new MemoryStore(dataDir, seedFile).hasSeededHistory("session-a"), true);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

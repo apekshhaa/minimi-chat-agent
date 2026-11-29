@@ -8,11 +8,11 @@
     "node": ">=20"
   },
   "scripts": {
-    "dev": "node --import ./scripts/windows-tsx-preload.mjs --watch --import=tsx src/server.ts",
-    "start": "node --import ./scripts/windows-tsx-preload.mjs --import=tsx src/server.ts",
-    "seed": "node --import ./scripts/windows-tsx-preload.mjs --import=tsx scripts/seed-demo.ts",
+    "dev": "node --import ./scripts/tsx-portable-preload.mjs --import tsx --watch src/server.ts",
+    "start": "node --import ./scripts/tsx-portable-preload.mjs --import tsx src/server.ts",
+    "seed": "node --import ./scripts/tsx-portable-preload.mjs --import tsx scripts/seed-demo.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node --import ./scripts/windows-tsx-preload.mjs --import=tsx --test test/*.test.ts"
+    "test": "node --import ./scripts/tsx-portable-preload.mjs --import tsx --test"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.14.0",
