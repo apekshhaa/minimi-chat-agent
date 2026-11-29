@@ -133,23 +133,6 @@ function parseDuckDuckGoHtml(html: string): SearchHit[] {
   return out;
 }
 
-async function wikipediaFallback(query: string, fetchImpl: typeof fetch, signal?: AbortSignal): Promise<SearchHit[]> {
-  const url = new URL("https://en.wikipedia.org/w/api.php");
-  for (const [key, value] of Object.entries({ action: "query", list: "search", format: "json", srsearch: query, srlimit: "6" })) url.searchParams.set(key, value);
-  const response = await fetchImpl(url, {
-    headers: { accept: "application/json", "user-agent": "Mozilla/5.0 (compatible; MinimiChat/1.0)" },
-    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
-  });
-  if (!response.ok) throw new Error(`Wikipedia returned ${response.status}`);
-  const json: any = await response.json();
-  return (json.query?.search ?? []).map((result: any) => {
-    const title = String(result.title ?? "Wikipedia result");
-    const article = `https://en.wikipedia.org/wiki/${encodeURIComponent(title.replace(/ /g, "_"))}`;
-    const safeUrl = sanitizeHttpUrl(article);
-    return safeUrl ? { title, url: safeUrl, content: decodeHtml(String(result.snippet ?? "")).slice(0, EXCERPT_CHARS) } : null;
-  }).filter((hit: SearchHit | null): hit is SearchHit => hit !== null);
-}
-
 export class DuckDuckGoSearch implements SearchProvider {
   constructor(private fetchImpl: typeof fetch = fetch) {}
 
@@ -172,15 +155,28 @@ export class DuckDuckGoSearch implements SearchProvider {
       if (signal?.aborted) throw error;
       // Try the secondary public index when DuckDuckGo is unavailable or blocks the request.
     }
-    if (ddgHits.length) return ddgHits;
-    return wikipediaFallback(q.query, this.fetchImpl, signal);
+    return ddgHits;
   }
 }
 
-export function createSearchProvider(env: NodeJS.ProcessEnv = process.env): SearchProvider {
-  if (env.TAVILY_API_KEY) return new TavilySearch(env.TAVILY_API_KEY);
-  if (env.BRAVE_API_KEY) return new BraveSearch(env.BRAVE_API_KEY);
-  return new DuckDuckGoSearch();
+export class FallbackSearch implements SearchProvider {
+  constructor(private primary: SearchProvider, private fallback: SearchProvider) {}
+
+  async search(q: SearchQuery, signal?: AbortSignal): Promise<SearchHit[]> {
+    try {
+      return await this.primary.search(q, signal);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return this.fallback.search(q, signal);
+    }
+  }
+}
+
+export function createSearchProvider(env: NodeJS.ProcessEnv = process.env, fetchImpl: typeof fetch = fetch): SearchProvider {
+  const fallback = new DuckDuckGoSearch(fetchImpl);
+  if (env.TAVILY_API_KEY) return new FallbackSearch(new TavilySearch(env.TAVILY_API_KEY, fetchImpl), fallback);
+  if (env.BRAVE_API_KEY) return new FallbackSearch(new BraveSearch(env.BRAVE_API_KEY, fetchImpl), fallback);
+  return fallback;
 }
 
 /** Numbers sources per turn so citations like [3] stay stable across several searches. */

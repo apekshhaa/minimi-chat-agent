@@ -3,21 +3,26 @@ import express from "express";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createLLM, createOllamaLLM, runGroundedTurn, runTurn, type AgentEvent, type LLM } from "./agent.ts";
+import { createLLM, runTurn, type AgentEvent } from "./agent.ts";
 import { MemoryStore, isSafeId } from "./memory.ts";
 import { createSearchProvider } from "./search.ts";
 import { validTimeZone } from "./time.ts";
 
 const PORT = Number(process.env.PORT ?? 3000);
-const serverProvider = process.env.ANTHROPIC_API_KEY ? "anthropic"
-  : process.env.OPENAI_API_KEY ? "openai"
-  : process.env.GEMINI_API_KEY ? "gemini" : "anthropic";
-const serverApiKey = process.env.ANTHROPIC_API_KEY || process.env.OPENAI_API_KEY || process.env.GEMINI_API_KEY || "";
+const configuredProviders = [
+  ["anthropic", process.env.ANTHROPIC_API_KEY],
+  ["openai", process.env.OPENAI_API_KEY],
+  ["gemini", process.env.GEMINI_API_KEY],
+] as const;
+const selectedProvider = configuredProviders.find(([, key]) => !!key);
+if (!selectedProvider) {
+  throw new Error("No LLM API key configured. Copy .env.example to .env and set ANTHROPIC_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY.");
+}
+const [serverProvider, serverApiKey] = selectedProvider;
 const MODEL = process.env.MODEL || (serverProvider === "openai" ? "gpt-4o-mini" : serverProvider === "gemini" ? "gemini-3.8-flash" : "claude-sonnet-5-5");
 const DATA_DIR = path.resolve(process.env.DATA_DIR || "./data");
 const MAX_ROUNDS = Math.max(2, Number(process.env.MAX_ROUNDS ?? 4));
 const MAX_MESSAGE_CHARS = 4000;
-const OLLAMA_MODEL = process.env.OLLAMA_MODEL;
 const SESSION_COOKIE = "minimi_session";
 const SESSION_SECRET = process.env.SESSION_SECRET || randomBytes(32).toString("hex");
 if (!process.env.SESSION_SECRET) console.warn("SESSION_SECRET is unset; sessions will be invalidated when the server restarts.");
@@ -66,39 +71,20 @@ function rateLimit(userId: string, res: express.Response): boolean {
   return true;
 }
 
-const hasServerKey = !!serverApiKey;
-const searchMode = process.env.TAVILY_API_KEY || process.env.BRAVE_API_KEY ? "api" : "keyless";
-if (!hasServerKey) console.warn("No server LLM key found. Add one in the page for this tab or configure ANTHROPIC_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY.");
-
-const memory = new MemoryStore(DATA_DIR);
+const memory = new MemoryStore(DATA_DIR, path.join(DATA_DIR, "seed.jsonl"));
 const deps = {
-  llm: createLLM(serverProvider, serverApiKey || "missing"),
+  llm: createLLM(serverProvider, serverApiKey!),
   search: createSearchProvider(),
   memory,
   config: { model: MODEL, maxRounds: MAX_ROUNDS, maxTokens: 2000 },
 };
-
-async function availableOllamaModel(): Promise<string | null> {
-  try {
-    const response = await fetch("http://localhost:11434/api/tags", { signal: AbortSignal.timeout(1200) });
-    if (!response.ok) return null;
-    const json: any = await response.json();
-    const first = json.models?.[0]?.name;
-    return OLLAMA_MODEL || (typeof first === "string" ? first : null);
-  } catch { return null; }
-}
 
 const app = express();
 app.use(express.json({ limit: "50kb" }));
 app.use(express.static(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "public")));
 
 app.get("/api/health", (_req, res) => {
-  res.json({ ok: true, model: MODEL, keys: { anthropic: !!process.env.ANTHROPIC_API_KEY, tavily: !!process.env.TAVILY_API_KEY } });
-});
-
-app.get("/api/config", async (_req, res) => {
-  const localModel = hasServerKey ? null : await availableOllamaModel();
-  res.json({ hasServerKey, searchMode, runtimeMode: hasServerKey ? "cloud" : localModel ? "ollama" : "extractive" });
+  res.json({ ok: true, model: MODEL, provider: serverProvider });
 });
 
 app.get("/api/thread", async (req, res) => {
@@ -118,12 +104,6 @@ app.post("/api/chat", async (req, res) => {
   if (!isSafeId(threadId)) return void res.status(400).json({ error: "bad thread id" });
   if (typeof message !== "string" || !message.trim() || message.length > MAX_MESSAGE_CHARS)
     return void res.status(400).json({ error: `message must be 1-${MAX_MESSAGE_CHARS} characters` });
-  const headerKey = req.get("X-LLM-Api-Key")?.trim();
-  const headerProvider = req.get("X-LLM-Provider")?.trim().toLowerCase();
-  const provider = headerKey ? headerProvider : serverProvider;
-  if (headerKey && headerKey.length > 512) return void res.status(400).json({ error: "API key is too long" });
-  if (headerKey && !["anthropic", "openai", "gemini"].includes(provider ?? ""))
-    return void res.status(400).json({ error: "Choose Anthropic, OpenAI, or Gemini for this key" });
   if (activeUsers.has(userId)) return void res.status(429).json({ error: "a chat request is already in progress" });
   if (!rateLimit(userId, res)) return;
   activeUsers.add(userId);
@@ -142,21 +122,13 @@ app.post("/api/chat", async (req, res) => {
   res.on("close", () => ac.abort());
 
   try {
-    let selectedLLM: LLM | undefined;
-    if (headerKey) selectedLLM = createLLM(provider as "anthropic" | "openai" | "gemini", headerKey);
-    else if (hasServerKey) selectedLLM = deps.llm;
-    else {
-      const localModel = await availableOllamaModel();
-      if (localModel) selectedLLM = createOllamaLLM(localModel);
-    }
     const input = { userId, threadId, message: message.trim(), tz: validTimeZone(tz) ? tz : "UTC", signal: ac.signal };
-    if (selectedLLM) await runTurn(deps, { ...input, llm: selectedLLM }, send);
-    else await runGroundedTurn(deps, input, send);
+    await runTurn(deps, input, send);
   } catch (e: any) {
     if (!ac.signal.aborted) {
       console.error("turn failed:", e?.message ?? e);
       const msg = /api[_ -]?key|authentication|401/i.test(String(e?.message))
-        ? "The selected LLM API key is missing or invalid. Check the configured key or the temporary key provider."
+        ? "The configured LLM API key is missing or invalid. Check your .env settings."
         : "Something went wrong while answering. Please try again.";
       send({ type: "error", message: msg });
     }

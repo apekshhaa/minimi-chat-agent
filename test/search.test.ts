@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { SourceRegistry, TavilySearch, formatResults } from "../src/search.ts";
+import { createSearchProvider, SourceRegistry, TavilySearch, formatResults } from "../src/search.ts";
 
 const okResponse = (results: unknown[]) =>
   new Response(JSON.stringify({ results }), { status: 200, headers: { "content-type": "application/json" } });
@@ -35,6 +35,21 @@ test("does not retry a 401", async () => {
   const fake = (async () => (calls++, new Response("no", { status: 401 }))) as unknown as typeof fetch;
   await assert.rejects(() => new TavilySearch("bad", fake).search({ query: "q" }));
   assert.equal(calls, 1);
+});
+
+test("falls back from a failing keyed provider to DuckDuckGo", async () => {
+  const calls: string[] = [];
+  const fake = (async (input: any) => {
+    const url = String(input);
+    calls.push(url);
+    if (url.includes("api.tavily.com")) return new Response("provider unavailable", { status: 503 });
+    return new Response('<div class="result"><div><a class="result__a" href="https://example.com/page">Example</a><a class="result__snippet">A useful snippet.</a></div></div>', { status: 200 });
+  }) as unknown as typeof fetch;
+  const provider = createSearchProvider({ TAVILY_API_KEY: "test" }, fake);
+  const results = await provider.search({ query: "example" });
+  assert.equal(calls.length, 3); // two Tavily attempts, then DuckDuckGo
+  assert.equal(results[0]?.url, "https://example.com/page");
+  assert.equal(results[0]?.content, "A useful snippet.");
 });
 
 test("source numbers stay stable across searches and dedupe by URL", () => {

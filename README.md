@@ -1,4 +1,4 @@
-# Chat agent with web search and time-aware memory
+# Chat agent with web search and temporal memory
 
 Built for the minimi hiring challenge. Read [DESIGN.md](./DESIGN.md) for how and why.
 
@@ -6,12 +6,16 @@ Built for the minimi hiring challenge. Read [DESIGN.md](./DESIGN.md) for how and
 
 ```bash
 git clone <repository-url> minimi-chat-agent
-cd minimi-chat-agent && npm install && npm start
+cd minimi-chat-agent
+npm install
+cp .env.example .env
+# Set one LLM API key in .env, then:
+npm start
 ```
 
-Open http://localhost:3000. `npm install && npm start` is playable immediately with zero API keys: DuckDuckGo provides live web search and the app's temporal memory provides recall. If Ollama is already running on `http://localhost:11434`, the app uses it automatically; otherwise it produces clearly tagged, cited extractive answers.
+Startup fails fast with setup instructions if no key is configured. If more than one is set, Anthropic, then OpenAI, then Gemini is selected.
 
-Add any of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` in the shell or `.env` to upgrade to full LLM synthesis. A temporary key can also be entered in the page; it is kept only in that browser tab's `sessionStorage` and sent in the request header, never written to disk.
+Open http://localhost:3000. Web search uses Tavily or Brave when configured; if neither is configured, or the selected search API fails, it falls back to keyless DuckDuckGo.
 
 Optional `.env` configuration (copy `.env.example` if needed):
 
@@ -25,16 +29,16 @@ BRAVE_API_KEY=
 
 ## Memory
 
-Browser sessions receive a signed cookie and cannot select another user's memory. Ask questions in one browser session, then refer back to earlier conversations in that session to exercise recall.
+Browser sessions receive a signed cookie and cannot select another user's memory. To try the time-shifted benchmark conversations, run `npm run seed` before opening the app. This writes `data/seed.jsonl`; on first use, each signed browser session gets its own private copy in its user log. Later writes stay private to that session. Existing sessions with a log are not reseeded; open a fresh private browser session to try a newly generated seed.
 
 ## Layout
 
 | File | Job |
 |---|---|
-| `src/agent.ts` | Cloud/local LLM loop, no-key grounded answers, recall, parallel search, persist |
+| `src/agent.ts` | Provider adapters, LLM loop, temporal recall, parallel search, persistence |
 | `src/memory.ts` | Append-only log, date and lexical recall, memory rendering |
 | `src/time.ts` | Timezone-safe date resolution ("last Tuesday" to a day window) |
-| `src/search.ts` | Search tool, Tavily/Brave/DuckDuckGo providers, caching, URL validation, source numbering |
+| `src/search.ts` | Search tool, Tavily/Brave with DuckDuckGo failover, URL validation, source numbering |
 | `src/prompt.ts` | System prompt (stable, cached) and dynamic context |
 | `src/server.ts` | Express + SSE streaming |
 | `public/index.html` | Chat UI (no build step) |
@@ -42,10 +46,10 @@ Browser sessions receive a signed cookie and cannot select another user's memory
 ## Test
 
 ```bash
-npm test          # 26 tests: time, memory, search, agent loop (fake model, no keys needed)
+npm test          # built-in node:test suite (fake model and search; no paid API calls)
 npm run typecheck
 ```
 
 ## Config
 
-`MODEL` (provider-appropriate default), `OLLAMA_MODEL`, `PORT`, `DATA_DIR`, `MAX_ROUNDS`, `SESSION_SECRET`, `RATE_LIMIT_MAX`, and `RATE_LIMIT_WINDOW_MS`. Search uses DuckDuckGo when neither search API key is set. See `.env.example`.
+`MODEL` (provider-appropriate default), `PORT`, `DATA_DIR`, `MAX_ROUNDS`, `SESSION_SECRET`, `RATE_LIMIT_MAX`, and `RATE_LIMIT_WINDOW_MS`. See `.env.example` for model and search key configuration.

@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type Anthropic from "@anthropic-ai/sdk";
-import { runTurn, type AgentEvent, type LLM, type LLMParams } from "../src/agent.ts";
+import { createLLM, runTurn, type AgentEvent, type LLM, type LLMParams } from "../src/agent.ts";
 import { MemoryStore } from "../src/memory.ts";
 import type { SearchProvider, SearchQuery } from "../src/search.ts";
 
@@ -71,14 +71,141 @@ test("runs two searches in parallel, numbers sources, streams text, persists the
     // second call carries tool results with numbered sources
     const toolResults = (calls[1]!.messages.at(-1)!.content as Anthropic.ToolResultBlockParam[]).map((b) => String(b.content));
     assert.ok(toolResults.some((c) => c.includes("[1]")) && toolResults.some((c) => c.includes("[2]")));
+    const returnedIds = (calls[1]!.messages.at(-1)!.content as Anthropic.ToolResultBlockParam[]).map((b) => b.tool_use_id).sort();
+    assert.deepEqual(returnedIds, ["t1", "t2"]);
 
     const saved = await memory.load("u1");
     assert.equal(saved.length, 2);
     assert.equal(saved[1]!.sources?.length, 2);
+    assert.match(saved[1]!.sources![0]!.url, /pipedrive/);
+    assert.match(saved[1]!.sources![1]!.url, /hubspot/);
     assert.deepEqual(saved[1]!.searches?.sort(), ["hubspot pricing", "pipedrive pricing"]);
   } finally {
     await cleanup();
   }
+});
+
+test("time-shifted benchmark recalls dated turns, searches for verification, and keeps only safe citations", async () => {
+  const { memory, cleanup } = await setup();
+  try {
+    const seeded = [
+      { id: "u-nov3", requestId: "nov3", ts: "2026-11-03T04:10:00Z", threadId: "seed-nov3", role: "user" as const, text: "Explain Postgres and MySQL for a small SaaS." },
+      { id: "a-nov3", requestId: "nov3", ts: "2026-11-03T04:10:20Z", threadId: "seed-nov3", role: "assistant" as const, text: "Postgres is the safer default for a small SaaS." },
+      { id: "u-mon", requestId: "mon", ts: "2026-11-23T05:35:00Z", threadId: "seed-mon", role: "user" as const, text: "We shortlisted HubSpot, Pipedrive, Zoho CRM, Freshsales, and Salesforce Starter." },
+      { id: "a-mon", requestId: "mon", ts: "2026-11-23T05:35:20Z", threadId: "seed-mon", role: "assistant" as const, text: "Pipedrive is simple; HubSpot has a broad suite." },
+      { id: "u-tue", requestId: "tue", ts: "2026-11-24T11:00:00Z", threadId: "seed-tue", role: "user" as const, text: "Which managed Postgres hosting should a small startup use?" },
+      { id: "a-tue", requestId: "tue", ts: "2026-11-24T11:00:20Z", threadId: "seed-tue", role: "assistant" as const, text: "Neon and Supabase are quick to start; AWS RDS is conventional for AWS teams." },
+    ];
+    await memory.append("bench", seeded);
+    const cases = [
+      { message: "What did I ask you on 3 November? Is your answer still correct today?", match: /Postgres and MySQL/, since: "2026-11-03" },
+      { message: "On Monday we shortlisted 5 CRM tools. Has any of them changed pricing since?", match: /HubSpot, Pipedrive/, since: "2026-11-23" },
+      { message: "Last Tuesday I asked you about Postgres hosting. Has any pricing changed since then?", match: /managed Postgres hosting/, since: "2026-11-24" },
+    ];
+    for (const [i, benchmark] of cases.entries()) {
+      const searched: SearchQuery[] = [];
+      const { llm, calls } = fakeLLM([
+        () => msg([toolUse(`verify-${i}`, "current pricing updates", benchmark.since)], "tool_use"),
+        (_p, onText) => (onText("I couldn't confirm any additional changes from the available evidence [1]."), msg([text("I couldn't confirm any additional changes from the available evidence [1].")], "end_turn")),
+      ]);
+      const result = await runTurn({
+        llm,
+        search: { search: async (query) => {
+          searched.push(query);
+          return [
+            { title: "Current official information", url: "https://example.com/current", content: "Current details." },
+            { title: "Unsafe", url: "javascript:alert(1)", content: "Must not become a citation." },
+          ];
+        } },
+        memory,
+        now: () => NOW,
+        config: { model: "test", maxRounds: 3, maxTokens: 100 },
+      }, { userId: "bench", threadId: `new-${i}`, message: benchmark.message, tz: TZ }, () => {});
+
+      const context = calls[0]!.system.map((block) => block.text).join("\n");
+      assert.match(context, benchmark.match);
+      assert.match(context, /I couldn't confirm/);
+      assert.equal(searched.length, 1);
+      assert.equal(searched[0]!.since, benchmark.since);
+      assert.match(result, /I couldn't confirm/);
+      const savedAssistant = (await memory.thread("bench", `new-${i}`)).find((turn) => turn.role === "assistant")!;
+      assert.ok(savedAssistant.sources?.length);
+      assert.ok(savedAssistant.sources!.every((source) => /^https?:$/.test(new URL(source.url).protocol)));
+      const toolResult = calls[1]!.messages.at(-1)!.content as Anthropic.ToolResultBlockParam[];
+      assert.deepEqual(toolResult.map((entry) => entry.tool_use_id), [`verify-${i}`]);
+    }
+  } finally {
+    await cleanup();
+  }
+});
+
+test("Gemini keeps parallel calls with the same function name and returns each result", async () => {
+  const requests: any[] = [];
+  const fakeFetch = (async (_url: any, init: any) => {
+    requests.push(JSON.parse(init.body));
+    const payload = requests.length === 1
+      ? { candidates: [{ content: { parts: [
+        { functionCall: { name: "web_search", args: { query: "postgres pricing" } } },
+        { functionCall: { name: "web_search", args: { query: "crm pricing" } } },
+      ] } }] }
+      : { candidates: [{ content: { parts: [{ text: "Both searches are complete." }] } }] };
+    return new Response(`data: ${JSON.stringify(payload)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+  }) as unknown as typeof fetch;
+  const llm = createLLM("gemini", "test-key", fakeFetch);
+  const params = {
+    model: "gemini-test", max_tokens: 100, system: [{ type: "text", text: "system" }],
+    messages: [{ role: "user", content: "Compare current pricing." }],
+    tools: [{ name: "web_search", description: "search", input_schema: { type: "object", properties: { query: { type: "string" } } } }],
+  } as unknown as LLMParams;
+  const first = await llm.stream(params, () => {});
+  const calls = first.content.filter((block) => block.type === "tool_use");
+  assert.equal(calls.length, 2);
+  assert.notEqual(calls[0]!.id, calls[1]!.id);
+  assert.deepEqual(calls.map((block: any) => block.input.query), ["postgres pricing", "crm pricing"]);
+
+  const results = calls.map((block: any) => ({ type: "tool_result", tool_use_id: block.id, content: `result for ${block.input.query}` }));
+  const followup = { ...params, messages: [...params.messages, { role: "assistant", content: first.content }, { role: "user", content: results }] } as unknown as LLMParams;
+  await llm.stream(followup, () => {});
+  const returned = requests[1]!.contents.flatMap((turn: any) => turn.parts ?? []).filter((part: any) => part.functionResponse);
+  assert.equal(returned.length, 2);
+  assert.deepEqual(returned.map((part: any) => part.functionResponse.id), calls.map((block) => block.id));
+  assert.match(JSON.stringify(returned), /postgres pricing/);
+  assert.match(JSON.stringify(returned), /crm pricing/);
+});
+
+test("OpenAI keeps parallel tool indexes and pairs every follow-up result by call ID", async () => {
+  const requests: any[] = [];
+  const fakeFetch = (async (_url: any, init: any) => {
+    requests.push(JSON.parse(init.body));
+    const event = requests.length === 1
+      ? { choices: [{ delta: { tool_calls: [
+        { index: 0, id: "call-postgres", type: "function", function: { name: "web_search", arguments: '{"query":"postgres pricing"}' } },
+        { index: 1, id: "call-crm", type: "function", function: { name: "web_search", arguments: '{"query":"crm pricing"}' } },
+      ] } }] }
+      : { choices: [{ delta: { content: "Both searches are complete." } }] };
+    return new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+  }) as unknown as typeof fetch;
+  const llm = createLLM("openai", "test-key", fakeFetch);
+  const params = {
+    model: "openai-test", max_tokens: 100, system: [{ type: "text", text: "system" }],
+    messages: [{ role: "user", content: "Compare current pricing." }],
+    tools: [{ name: "web_search", description: "search", input_schema: { type: "object", properties: { query: { type: "string" } } } }],
+  } as unknown as LLMParams;
+  const first = await llm.stream(params, () => {});
+  const calls = first.content.filter((block) => block.type === "tool_use");
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls.map((block: any) => block.id), ["call-postgres", "call-crm"]);
+
+  const results = calls.map((block: any) => ({ type: "tool_result", tool_use_id: block.id, content: `result for ${block.input.query}` }));
+  const followup = { ...params, messages: [...params.messages, { role: "assistant", content: first.content }, { role: "user", content: results }] } as unknown as LLMParams;
+  await llm.stream(followup, () => {});
+  const messages = requests[1]!.messages;
+  const callsSent = messages.find((message: any) => message.role === "assistant").tool_calls;
+  const resultsSent = messages.filter((message: any) => message.role === "tool");
+  assert.equal(callsSent.length, 2);
+  assert.deepEqual(resultsSent.map((message: any) => message.tool_call_id), ["call-postgres", "call-crm"]);
+  assert.match(JSON.stringify(resultsSent), /postgres pricing/);
+  assert.match(JSON.stringify(resultsSent), /crm pricing/);
 });
 
 test("injects current time and recalled memory into the model context", async () => {

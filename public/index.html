@@ -48,28 +48,10 @@
   textarea:focus { border-color:var(--accent); }
   #send { background:var(--accent); color:#fff; border:0; border-radius:12px; padding:10px 16px; }
   #send:disabled { opacity:.5; cursor:default; }
-  #key-banner { padding:12px 16px; border-bottom:1px solid var(--line); background:var(--card); }
-  #key-banner[hidden] { display:none; }
-  .key-inner { max-width:760px; margin:0 auto; }
-  .key-controls { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
-  .key-controls input,.key-controls select { font:inherit; color:var(--fg); background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:6px 9px; }
-  .key-controls input { flex:1; min-width:220px; }
-  .key-controls button { background:var(--accent); color:white; border:0; border-radius:8px; padding:6px 12px; }
-  #key-status { color:var(--muted); font-size:13px; }
 </style>
 </head>
 <body>
 <header><b>Chat agent</b><button class="ghost" id="new">New chat</button></header>
-<section id="key-banner" hidden><div class="key-inner">
-  <div><strong id="mode-label">Running in zero-key mode (live web search + memory active, extractive answers).</strong> Optionally paste an Anthropic / OpenAI / Gemini key for full LLM synthesis. It stays in session storage and is sent only with chat requests.</div>
-  <div class="key-controls">
-    <select id="key-provider" aria-label="API key provider"><option value="anthropic">Anthropic</option><option value="openai">OpenAI</option><option value="gemini">Gemini</option></select>
-    <input id="api-key" type="password" placeholder="Paste API key" autocomplete="off" spellcheck="false">
-    <button id="save-key" type="button">Use in this tab</button>
-    <button id="clear-key" class="ghost" type="button">Clear</button>
-  </div>
-  <div id="key-status" role="status"></div>
-</div></section>
 <div id="log"><div class="col" id="msgs"></div></div>
 <form id="form"><div class="row">
   <textarea id="input" rows="1" placeholder="Ask anything. I search the web when it matters." autofocus></textarea>
@@ -82,16 +64,10 @@ const store = {
   get: (k) => { try { return localStorage.getItem(k); } catch { return null; } },
   set: (k, v) => { try { localStorage.setItem(k, v); } catch {} },
 };
-const tabStore = {
-  get: (k) => { try { return sessionStorage.getItem(k); } catch { return null; } },
-  set: (k, v) => { try { sessionStorage.setItem(k, v); } catch {} },
-  remove: (k) => { try { sessionStorage.removeItem(k); } catch {} },
-};
 const rid = (p) => p + crypto.randomUUID().replace(/-/g, "").slice(0, 20);
 let threadId = store.get("tid") || rid("t_");
 store.set("tid", threadId);
 const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-let hasServerKey = false;
 
 let messages = []; // {role, text, sources, status, live}
 let busy = false;
@@ -188,13 +164,7 @@ async function send(text) {
   const a = { role: "assistant", text: "", sources: [], status: "Thinking", live: true };
   messages.push(a); render();
   try {
-    const headers = { "content-type": "application/json" };
-    const temporaryKey = tabStore.get("llm-api-key");
-    if (temporaryKey) {
-      headers["X-LLM-Api-Key"] = temporaryKey;
-      headers["X-LLM-Provider"] = tabStore.get("llm-provider") || "anthropic";
-    }
-    const res = await fetch("/api/chat", { method: "POST", credentials: "same-origin", headers, body: JSON.stringify({ threadId, message: text, tz }) });
+    const res = await fetch("/api/chat", { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: JSON.stringify({ threadId, message: text, tz }) });
     if (!res.ok || !res.body) throw new Error((await res.json().catch(() => ({}))).error || "Request failed");
     const reader = res.body.getReader(), dec = new TextDecoder();
     let buf = "";
@@ -224,36 +194,6 @@ async function send(text) {
   }
 }
 
-async function loadConfig() {
-  try {
-    const res = await fetch("/api/config", { credentials: "same-origin" });
-    const config = await res.json();
-    hasServerKey = !!config.hasServerKey;
-    $("key-banner").hidden = hasServerKey;
-    if (!hasServerKey) {
-      if (config.runtimeMode === "ollama") $("mode-label").textContent = "Running with local Ollama (live web search + memory active).";
-      const key = tabStore.get("llm-api-key");
-      const provider = tabStore.get("llm-provider") || "anthropic";
-      $("key-provider").value = provider;
-      if (key) $("mode-label").textContent = `Temporary ${provider} key selected for full LLM synthesis.`;
-      $("key-status").textContent = `${config.searchMode === "keyless" ? "Web search is ready with keyless DuckDuckGo. " : "Web search API is configured. "}${key ? `A temporary ${provider} key is saved for this tab.` : "Your temporary key will not be written to disk."}`;
-    }
-  } catch { /* The chat page remains usable if config discovery fails. */ }
-}
-
-$("save-key").onclick = () => {
-  const key = $("api-key").value.trim();
-  if (!key) { $("key-status").textContent = "Paste an API key first."; return; }
-  tabStore.set("llm-api-key", key);
-  tabStore.set("llm-provider", $("key-provider").value);
-  $("api-key").value = "";
-  $("key-status").textContent = `Temporary ${$("key-provider").value} key saved for this tab only.`;
-};
-$("clear-key").onclick = () => {
-  tabStore.remove("llm-api-key"); tabStore.remove("llm-provider");
-  $("key-status").textContent = "Temporary key cleared.";
-};
-
 async function restore() {
   try {
     const r = await fetch(`/api/thread?threadId=${encodeURIComponent(threadId)}`, { credentials: "same-origin" });
@@ -267,7 +207,6 @@ $("input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shif
 $("input").addEventListener("input", (e) => { e.target.style.height = "auto"; e.target.style.height = e.target.scrollHeight + "px"; });
 $("new").onclick = () => { if (busy) return; threadId = rid("t_"); store.set("tid", threadId); messages = []; render(); $("input").focus(); };
 restore();
-loadConfig();
 </script>
 </body>
 </html>

@@ -1,7 +1,6 @@
 /**
- * Seeds a demo user's memory with past conversations at realistic dates, so the
- * time-aware recall can be tried without waiting a week:
- *   npm run seed   then open http://localhost:3000/?user=demo
+ * Writes shared benchmark fixtures that MemoryStore copies into each new
+ * signed session's private log. Run `npm run seed`, then open http://localhost:3000.
  * The stored answers are fixtures: they contain no prices or facts about the real world.
  */
 import { promises as fs } from "node:fs";
@@ -68,6 +67,6 @@ const turns: Turn[] = ex.flatMap((e, i) => [
 
 const dir = path.resolve(process.env.DATA_DIR || "./data");
 await fs.mkdir(dir, { recursive: true });
-await fs.writeFile(path.join(dir, "demo.jsonl"), turns.map((t) => JSON.stringify(t)).join("\n") + "\n");
-console.log(`Seeded ${ex.length} past exchanges for user "demo" in ${dir}/demo.jsonl (timezone ${tz}).`);
-console.log("Open http://localhost:3000/?user=demo and try: \"On Monday we shortlisted 5 CRM tools. Has any of them changed pricing since?\"");
+await fs.writeFile(path.join(dir, "seed.jsonl"), turns.map((t) => JSON.stringify(t)).join("\n") + "\n");
+console.log(`Wrote ${ex.length} benchmark exchanges to ${dir}/seed.jsonl (timezone ${tz}).`);
+console.log("New signed browser sessions each receive a private copy. Open http://localhost:3000 and ask about Monday's CRM shortlist, last Tuesday's Postgres hosting, or 3 November's Postgres/MySQL question.");

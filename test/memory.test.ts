@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { MemoryStore, recall, renderMemory, toExchanges, type Turn } from "../src/memory.ts";
@@ -84,5 +84,27 @@ test("store persists and reloads", async () => {
     await assert.rejects(() => a.load("../etc/passwd"));
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("seed history is copied into each new session log without sharing later writes", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "seed-memory-"));
+  try {
+    const dataDir = path.join(root, "data");
+    const seedFile = path.join(dataDir, "seed.jsonl");
+    const seed = pair("seed-thread", "2026-11-23T05:35:00Z", "We shortlisted HubSpot and Pipedrive CRM tools.", "Pipedrive is simple.");
+    await mkdir(dataDir, { recursive: true });
+    await writeFile(seedFile, seed.map((turn) => JSON.stringify(turn)).join("\n") + "\n", "utf8");
+
+    const a = new MemoryStore(dataDir, seedFile);
+    const b = new MemoryStore(dataDir, seedFile);
+    assert.equal((await a.thread("session-a", "seed-thread")).length, 2);
+    assert.equal((await b.thread("session-b", "seed-thread")).length, 2);
+    await a.append("session-a", [{ id: "new", requestId: "new", ts: NOW.toISOString(), threadId: "new-thread", role: "user", text: "private follow-up" }]);
+
+    assert.equal((await new MemoryStore(dataDir, seedFile).load("session-a")).length, 3);
+    assert.equal((await new MemoryStore(dataDir, seedFile).load("session-b")).length, 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });

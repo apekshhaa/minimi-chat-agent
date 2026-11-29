@@ -64,7 +64,7 @@ export async function withUserLock<T>(userId: string, fn: () => Promise<T>): Pro
 
 export class MemoryStore {
   private cache = new Map<string, Turn[]>();
-  constructor(private dir: string) {}
+  constructor(private dir: string, private seedFile?: string) {}
 
   private file(userId: string) {
     if (!isSafeId(userId)) throw new Error("invalid user id");
@@ -76,7 +76,25 @@ export class MemoryStore {
     if (hit) return hit;
     let turns: Turn[] = [];
     try {
-      const raw = await fs.readFile(this.file(userId), "utf8");
+      let raw: string;
+      try {
+        raw = await fs.readFile(this.file(userId), "utf8");
+      } catch (error: any) {
+        if (error?.code !== "ENOENT" || !this.seedFile) throw error;
+        try {
+          const seed = await fs.readFile(this.seedFile, "utf8");
+          await fs.mkdir(this.dir, { recursive: true });
+          try {
+            await fs.writeFile(this.file(userId), seed, { encoding: "utf8", flag: "wx" });
+          } catch (createError: any) {
+            if (createError?.code !== "EEXIST") throw createError;
+          }
+          raw = await fs.readFile(this.file(userId), "utf8");
+        } catch (seedError: any) {
+          if (seedError?.code === "ENOENT") raw = "";
+          else throw seedError;
+        }
+      }
       turns = raw
         .split("\n")
         .filter(Boolean)
