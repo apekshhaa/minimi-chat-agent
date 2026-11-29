@@ -104,42 +104,76 @@ export class BraveSearch implements SearchProvider {
 }
 
 function decodeHtml(raw: string): string {
+  const codePoint = (value: number) => value >= 0 && value <= 0x10ffff ? String.fromCodePoint(value) : "�";
   return raw.replace(/<[^>]*>/g, " ").replace(/&amp;/g, "&").replace(/&quot;/g, '"')
     .replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
-    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
-    .replace(/&#x([\da-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))
+    .replace(/&#(\d+);/g, (_, n) => codePoint(Number(n)))
+    .replace(/&#x([\da-f]+);/gi, (_, n) => codePoint(parseInt(n, 16)))
     .replace(/\s+/g, " ").trim();
+}
+
+function parseDuckDuckGoHtml(html: string): SearchHit[] {
+  const out: SearchHit[] = [];
+  const blocks = html.match(/<div\b[^>]*class="[^"]*result[^"]*"[^>]*>[\s\S]*?<\/div>\s*<\/div>/gi) ?? [];
+  for (const block of blocks) {
+    const link = block.match(/<a\b(?=[^>]*class="[^"]*result__a[^"]*")([^>]*)>([\s\S]*?)<\/a>/i);
+    const href = link?.[1]?.match(/\bhref="([^"]+)"/i)?.[1];
+    if (!link || !href) continue;
+    let target = decodeHtml(href);
+    try {
+      const parsed = new URL(target, "https://duckduckgo.com");
+      target = parsed.searchParams.get("uddg") ?? parsed.href;
+    } catch { continue; }
+    const safeUrl = sanitizeHttpUrl(target);
+    if (!safeUrl) continue;
+    const snippet = block.match(/class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/[^>]+>/i);
+    out.push({ title: decodeHtml(link[2]!), url: safeUrl, content: decodeHtml(snippet?.[1] ?? "").slice(0, EXCERPT_CHARS) });
+    if (out.length === 6) break;
+  }
+  return out;
+}
+
+async function wikipediaFallback(query: string, fetchImpl: typeof fetch, signal?: AbortSignal): Promise<SearchHit[]> {
+  const url = new URL("https://en.wikipedia.org/w/api.php");
+  for (const [key, value] of Object.entries({ action: "query", list: "search", format: "json", srsearch: query, srlimit: "6" })) url.searchParams.set(key, value);
+  const response = await fetchImpl(url, {
+    headers: { accept: "application/json", "user-agent": "Mozilla/5.0 (compatible; MinimiChat/1.0)" },
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
+  });
+  if (!response.ok) throw new Error(`Wikipedia returned ${response.status}`);
+  const json: any = await response.json();
+  return (json.query?.search ?? []).map((result: any) => {
+    const title = String(result.title ?? "Wikipedia result");
+    const article = `https://en.wikipedia.org/wiki/${encodeURIComponent(title.replace(/ /g, "_"))}`;
+    const safeUrl = sanitizeHttpUrl(article);
+    return safeUrl ? { title, url: safeUrl, content: decodeHtml(String(result.snippet ?? "")).slice(0, EXCERPT_CHARS) } : null;
+  }).filter((hit: SearchHit | null): hit is SearchHit => hit !== null);
 }
 
 export class DuckDuckGoSearch implements SearchProvider {
   constructor(private fetchImpl: typeof fetch = fetch) {}
 
   async search(q: SearchQuery, signal?: AbortSignal): Promise<SearchHit[]> {
-    const url = new URL("https://html.duckduckgo.com/html/");
-    url.searchParams.set("q", q.query);
-    const res = await this.fetchImpl(url, {
-      headers: { "user-agent": "Mozilla/5.0 (compatible; MinimiChat/1.0)" },
-      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
-    });
-    if (!res.ok) throw new Error(`DuckDuckGo returned ${res.status}`);
-    const html = await res.text();
-    const out: SearchHit[] = [];
-    const blocks = html.match(/<div\b[^>]*class="[^"]*result[^"]*"[^>]*>[\s\S]*?<\/div>\s*<\/div>/gi) ?? [];
-    for (const block of blocks) {
-      const link = block.match(/<a\b[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
-      if (!link) continue;
-      let target = decodeHtml(link[1]!);
-      try {
-        const parsed = new URL(target, "https://duckduckgo.com");
-        target = parsed.searchParams.get("uddg") ?? parsed.href;
-      } catch { continue; }
-      const safeUrl = sanitizeHttpUrl(target);
-      if (!safeUrl) continue;
-      const snippet = block.match(/class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/[^>]+>/i);
-      out.push({ title: decodeHtml(link[2]!), url: safeUrl, content: decodeHtml(snippet?.[1] ?? "").slice(0, EXCERPT_CHARS) });
-      if (out.length === 6) break;
+    let ddgHits: SearchHit[] = [];
+    try {
+      const response = await this.fetchImpl("https://html.duckduckgo.com/html/", {
+        method: "POST",
+        headers: {
+          "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          accept: "text/html,application/xhtml+xml",
+          "accept-language": "en-US,en;q=0.9",
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({ q: q.query }).toString(),
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
+      });
+      if (response.ok) ddgHits = parseDuckDuckGoHtml(await response.text());
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      // Try the secondary public index when DuckDuckGo is unavailable or blocks the request.
     }
-    return out;
+    if (ddgHits.length) return ddgHits;
+    return wikipediaFallback(q.query, this.fetchImpl, signal);
   }
 }
 

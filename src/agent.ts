@@ -1,6 +1,6 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { randomUUID } from "node:crypto";
-import { MAX_RECALL_EXCHANGES, MemoryStore, recall, renderMemory, toExchanges, withUserLock, type SourceRef } from "./memory.ts";
+import { MAX_RECALL_EXCHANGES, MemoryStore, recall, renderMemory, toExchanges, withUserLock, type Recall, type SourceRef } from "./memory.ts";
 import { INSTRUCTIONS, dynamicContext } from "./prompt.ts";
 import { SEARCH_TOOL, SourceRegistry, formatResults, type SearchProvider } from "./search.ts";
 import { formatDay, formatStamp } from "./time.ts";
@@ -261,6 +261,21 @@ export async function runTurn(deps: AgentDeps, input: TurnInput, emit: (e: Agent
 }
 
 const SMALL_TALK = /^(hi|hello|hey|good morning|good afternoon|good evening|thanks|thank you|bye|goodbye)[!. ]*$/i;
+const PAST_CHAT_CUE = /\b(?:what did (?:i|we) ask|did i ask|have i asked|i asked(?: you)?|what did you (?:say|tell|recommend)|we (?:discussed|talked|covered|shortlisted)|you (?:said|told|recommended|suggested|mentioned)|earlier|last time|previous(?:ly)? (?:conversation|chat|question|answer|asked|discussed)|remember|past conversation|our conversation|our chat|that answer|your answer|still (?:correct|true|valid|right|accurate)|those (?:options|tools))\b/i;
+
+export function normalizeNoKeyQuery(message: string): string {
+  let query = message.trim()
+    .replace(/^\s*(?:please\s+)?(?:can you\s+)?/i, "")
+    .replace(/^what (?:has )?changed in\s+/i, "")
+    .replace(/^tell me about\s+/i, "")
+    .replace(/\b(?:this|last|next)\s+(?:week|month|year)\b/gi, " ")
+    .replace(/\b(?:on\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/gi, " ")
+    .replace(/\b(?:today|yesterday|tomorrow|currently|right now)\b/gi, " ")
+    .replace(/[?!.]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return query || message.trim().replace(/[?!.]+/g, " ").trim();
+}
 
 /** No-key answer path: it still runs app-owned memory recall and live search, then cites retrieved material. */
 export async function runGroundedTurn(deps: AgentDeps, input: TurnInput, emit: (e: AgentEvent) => void): Promise<string> {
@@ -269,9 +284,16 @@ export async function runGroundedTurn(deps: AgentDeps, input: TurnInput, emit: (
     const now = deps.now?.() ?? new Date();
     const turns = await deps.memory.load(input.userId);
     const exchanges = toExchanges(turns, MAX_RECALL_EXCHANGES);
-    const rec = recall({ exchanges, message: input.message, now, tz: input.tz, currentThreadId: input.threadId });
-    if (rec.reason !== "none") {
-      emit({ type: "status", text: rec.exchanges.length ? `Recalled ${rec.exchanges.length} earlier exchange${rec.exchanges.length === 1 ? "" : "s"}` : "No stored conversation found for that date" });
+    const asksPastChat = PAST_CHAT_CUE.test(input.message);
+    const rec: Recall = asksPastChat
+      ? recall({ exchanges, message: input.message, now, tz: input.tz, currentThreadId: input.threadId })
+      : { exchanges: [], windows: [], reason: "none" };
+    const threadHistory = exchanges.filter((exchange) => exchange.threadId === input.threadId && exchange.assistant)
+      .filter((exchange) => !rec.windows.length || rec.windows.some((window) => exchange.ts >= window.from && exchange.ts < window.to))
+      .slice(-3);
+    const recalled = [...rec.exchanges, ...threadHistory].sort((a, b) => a.ts.getTime() - b.ts.getTime()).slice(-3);
+    if (asksPastChat) {
+      emit({ type: "status", text: recalled.length ? `Recalled ${recalled.length} earlier exchange${recalled.length === 1 ? "" : "s"}` : "No stored conversation found for that reference" });
     }
 
     const requestId = randomUUID();
@@ -281,7 +303,7 @@ export async function runGroundedTurn(deps: AgentDeps, input: TurnInput, emit: (
     let hits: Awaited<ReturnType<SearchProvider["search"]>> = [];
     let searchError = "";
     if (!SMALL_TALK.test(input.message.trim())) {
-      const query = input.message.trim().slice(0, 300);
+      const query = normalizeNoKeyQuery(input.message).slice(0, 300);
       emit({ type: "status", text: `Searching: ${query}` });
       try {
         hits = await deps.search.search({ query }, input.signal);
@@ -294,9 +316,6 @@ export async function runGroundedTurn(deps: AgentDeps, input: TurnInput, emit: (
     }
 
     const parts = ["[No-Key Mode]"];
-    const recalled = rec.exchanges.length
-      ? rec.exchanges.slice(-3)
-      : exchanges.filter((exchange) => exchange.threadId === input.threadId && exchange.assistant).slice(-3);
     if (recalled.length) {
       parts.push("From your stored conversations:");
       for (const exchange of recalled) {
@@ -311,8 +330,8 @@ export async function runGroundedTurn(deps: AgentDeps, input: TurnInput, emit: (
           if (refs.length) parts.push(`  Sources from that answer: ${refs.map((n) => `[${n}]`).join(" ")}`);
         }
       }
-    } else if (rec.windows.length) {
-      parts.push(`I found no stored conversation for ${rec.windows.map((w) => w.label).join(", ")}.`);
+    } else if (asksPastChat) {
+      parts.push("I found no stored conversation matching that reference.");
     }
     if (hits.length) {
       parts.push("Live web results:");
@@ -330,7 +349,7 @@ export async function runGroundedTurn(deps: AgentDeps, input: TurnInput, emit: (
     await deps.memory.append(input.userId, [{
       id: randomUUID(), requestId, ts: (deps.now?.() ?? new Date()).toISOString(), threadId: input.threadId,
       role: "assistant", text: answer, sources: registry.list,
-      searches: SMALL_TALK.test(input.message.trim()) ? [] : [input.message.trim().slice(0, 300)],
+      searches: SMALL_TALK.test(input.message.trim()) ? [] : [normalizeNoKeyQuery(input.message).slice(0, 300)],
     }]);
     emit({ type: "done", ms: Date.now() - started });
     return answer;
